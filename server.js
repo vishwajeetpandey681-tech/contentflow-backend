@@ -2246,8 +2246,34 @@ app.put('/api/rewrite/:articleId/pass/:passId', (req, res) => {
   }
 })
 
+/** Fetch image from URL and upload to WordPress Media Library. Returns { id, url } or null. */
+async function uploadImageFromUrlToWordPress(imageUrl, wpCfg) {
+  if (!imageUrl || typeof imageUrl !== 'string' || !imageUrl.startsWith('http')) return null
+  const wpUrl = (wpCfg.wordpressUrl || '').trim().replace(/\/$/, '')
+  if (!wpUrl) return null
+  try {
+    const res = await fetchWithRetry(imageUrl, { headers: FETCH_HEADERS }, { maxRetries: 2, timeoutMs: 15000 })
+    if (!res.ok) return null
+    const contentType = res.headers.get('content-type') || 'image/jpeg'
+    const buf = Buffer.from(await res.arrayBuffer())
+    const ext = contentType.includes('png') ? 'png' : contentType.includes('webp') ? 'webp' : 'jpg'
+    const filename = `article-${Date.now()}.${ext}`
+    const headers = {
+      ...wpAuthHeaders(wpCfg.wordpressUser, wpCfg.wordpressPassword),
+      'Content-Type': contentType,
+      'Content-Disposition': `attachment; filename="${filename}"`,
+    }
+    const wpRes = await fetch(`${wpUrl}/wp-json/wp/v2/media`, { method: 'POST', headers, body: buf })
+    const json = await wpRes.json()
+    if (!wpRes.ok || json.code) return null
+    return { id: json.id, url: json.source_url || json.guid?.rendered || '' }
+  } catch {
+    return null
+  }
+}
+
 async function publishArticleToWordPress(articleId, opts = {}) {
-  const { status = 'draft', categoryId, authorId, tagIds, featuredMediaId, wordpressSiteId } = opts
+  let { status = 'draft', categoryId, authorId, tagIds, featuredMediaId, wordpressSiteId } = opts
   const data = loadData()
   const article = (data.articles || []).find(a => a && a.id === articleId)
   if (!article) throw new Error('Article not found')
@@ -2268,6 +2294,12 @@ async function publishArticleToWordPress(articleId, opts = {}) {
     throw new Error('WordPress credentials not configured. Add a site in WordPress settings.')
   }
 
+  // Auto-upload featured image from article source if none provided
+  if (!featuredMediaId && article.image) {
+    const uploaded = await uploadImageFromUrlToWordPress(article.image, wpCfg)
+    if (uploaded?.id) featuredMediaId = uploaded.id
+  }
+
   let wpStatus = status === 'publish' ? 'publish' : status === 'schedule' ? 'future' : 'draft'
   const footer = (rewrite.customFooter !== undefined && rewrite.customFooter !== null)
     ? rewrite.customFooter
@@ -2286,6 +2318,14 @@ async function publishArticleToWordPress(articleId, opts = {}) {
     metal_yoast_wpseo_focuskw: focusKw,
     metal_yoast_wpseo_metadesc: metaDesc,
     tags_Input: focusKw,
+    // Alternate meta keys for themes/ACF that use different names
+    post_title_mobile: mobileTitle,
+    post_short_description_mobile: metaDesc,
+    post_app_description: shortNews,
+    newspin_app_description: shortNews,
+    _post_title_mobile: mobileTitle,
+    _post_short_description_mobile: metaDesc,
+    _post_app_description: shortNews,
   }
   for (const f of cfg.wpCustomFields || []) {
     if (f.key) meta[f.key] = f.value
@@ -2460,6 +2500,27 @@ app.post('/api/settings/wordpress/media', express.raw({ type: '*/*', limit: '12m
   } catch (err) {
     console.error('[POST /api/settings/wordpress/media]', err)
     res.status(500).json({ error: err.message || 'Media upload failed' })
+  }
+})
+
+/** Upload article's source image to WordPress Media. Returns { id, url } for use as featured image. */
+app.post('/api/publish/:articleId/upload-source-image', async (req, res) => {
+  try {
+    const { wordpressSiteId } = req.body || {}
+    const data = loadData()
+    const article = (data.articles || []).find(a => a && a.id === req.params.articleId)
+    if (!article || !article.image) {
+      return res.status(400).json({ error: 'Article has no source image' })
+    }
+    const wpCfg = getWpSiteConfig(wordpressSiteId)
+    const uploaded = await uploadImageFromUrlToWordPress(article.image, wpCfg)
+    if (!uploaded) {
+      return res.status(500).json({ error: 'Could not fetch or upload source image' })
+    }
+    res.json({ data: { id: uploaded.id, url: uploaded.url } })
+  } catch (err) {
+    console.error('[POST /api/publish/:articleId/upload-source-image]', err)
+    res.status(500).json({ error: err.message || 'Upload failed' })
   }
 })
 
