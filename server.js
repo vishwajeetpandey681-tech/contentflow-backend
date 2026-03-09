@@ -1,0 +1,2583 @@
+import 'dotenv/config'
+import express from 'express'
+import cors from 'cors'
+import cron from 'node-cron'
+import Parser from 'rss-parser'
+import { Readability } from '@mozilla/readability'
+import { JSDOM } from 'jsdom'
+
+/** Parse HTML with JSDOM, tolerating invalid CSS in style tags (some sites cause parse errors). */
+function parseHtmlWithJSDOM(html, url) {
+  try {
+    return new JSDOM(html, { url })
+  } catch (e) {
+    const msg = (e && e.message) || ''
+    if (msg.includes('Could not parse CSS') || msg.includes('parse CSS') || msg.includes('stylesheet')) {
+      const stripped = html.replace(/<style[^>]*>[\s\S]*?<\/style>/gi, '')
+      return new JSDOM(stripped, { url })
+    }
+    throw e
+  }
+}
+import { ProxyAgent, fetch as undiciFetch } from 'undici'
+import { v4 as uuidv4 } from 'uuid'
+import bcrypt from 'bcryptjs'
+import jwt from 'jsonwebtoken'
+import { readFileSync, writeFileSync, existsSync, renameSync, unlinkSync, readdirSync } from 'fs'
+import { join, dirname } from 'path'
+import { fileURLToPath } from 'url'
+
+const JWT_SECRET = process.env.JWT_SECRET || 'contentflow-dev-secret-change-in-production'
+
+const __dirname = dirname(fileURLToPath(import.meta.url))
+const DATA_FILE = join(__dirname, 'data.json')
+
+function extractArticleUrl(item) {
+  const link = item.link ?? item.guid
+  if (typeof link === 'string') return link.trim() || null
+  if (link && typeof link === 'object') return link._ ?? link['#'] ?? link.href ?? null
+  return null
+}
+
+/** Normalize URL for dedup: strip utm/fbclid, fragments, trailing slash */
+function normalizeArticleUrl(url) {
+  if (!url || typeof url !== 'string') return ''
+  try {
+    const u = new URL(url.trim())
+    const params = u.searchParams
+    for (const key of [...params.keys()]) {
+      const k = key.toLowerCase()
+      if (k.startsWith('utm_') || k === 'fbclid' || k === 'gclid' || k === 'ref') params.delete(key)
+    }
+    u.hash = ''
+    let s = u.toString()
+    if (s.endsWith('/') && s.length > 8) s = s.slice(0, -1)
+    return s
+  } catch {
+    return url.trim()
+  }
+}
+
+/** Normalize headline for dedup: lowercase, trim, collapse whitespace */
+function normalizeHeadline(title) {
+  if (!title || typeof title !== 'string') return ''
+  return title.trim().toLowerCase().replace(/\s+/g, ' ')
+}
+
+/** Jaccard similarity of word sets (0–1). Used for headline similarity dedup. */
+function headlineSimilarity(a, b) {
+  if (!a || !b) return 0
+  const wordsA = new Set(a.toLowerCase().split(/\s+/).filter(Boolean))
+  const wordsB = new Set(b.toLowerCase().split(/\s+/).filter(Boolean))
+  if (wordsA.size === 0 && wordsB.size === 0) return 1
+  const intersection = [...wordsA].filter(w => wordsB.has(w)).length
+  const union = wordsA.size + wordsB.size - intersection
+  return union === 0 ? 1 : intersection / union
+}
+
+async function fetchFullArticle(url) {
+  const u = typeof url === 'string' ? url.trim() : null
+  if (!u || !u.startsWith('http')) {
+    throw new Error('Invalid or missing article URL')
+  }
+  const res = await fetchWithRetry(u, {
+    headers: { ...FETCH_HEADERS },
+  }, { maxRetries: 1, timeoutMs: 12000 })
+  if (!res.ok) throw new Error(`Failed to fetch: ${res.status}`)
+  const html = await res.text()
+  const dom = parseHtmlWithJSDOM(html, u)
+  const reader = new Readability(dom.window.document)
+  const article = reader.parse()
+  return article ? article.textContent || article.content : null
+}
+
+const parser = new Parser({
+  timeout: 22000,
+  headers: {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+    Accept: 'application/rss+xml, application/atom+xml, application/xml, text/xml, */*;q=0.8',
+    'Accept-Language': 'en-US,en;q=0.9',
+  },
+})
+
+const FETCH_HEADERS = {
+  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+  'Accept-Language': 'en-US,en;q=0.9',
+  'Sec-Fetch-Dest': 'document',
+  'Sec-Fetch-Mode': 'navigate',
+  'Sec-Fetch-Site': 'none',
+  'Sec-Fetch-User': '?1',
+  'Upgrade-Insecure-Requests': '1',
+}
+
+const RSS_FETCH_HEADERS = {
+  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+  Accept: 'application/rss+xml, application/atom+xml, application/xml, text/xml, */*;q=0.8',
+  'Accept-Language': 'en-US,en-IN;q=0.9,en;q=0.8',
+  'Cache-Control': 'no-cache',
+  'Sec-Fetch-Dest': 'empty',
+  'Sec-Fetch-Mode': 'cors',
+}
+
+/** Get Referer header from URL origin (helps bypass some 403 blocks). */
+function getRefererForUrl(url) {
+  try {
+    const u = new URL(url)
+    return u.origin + '/'
+  } catch {
+    return null
+  }
+}
+
+const USER_AGENTS = [
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Safari/605.1.15',
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0',
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0',
+]
+
+const FETCH_TIMEOUT_MS = 15000
+const FETCH_RETRIES = 2
+
+/** Get ProxyAgent for residential proxy when configured. Use '__none__' to disable. No proxy by default (free proxies are unreliable). */
+function getProxyDispatcher() {
+  const url = getConfig().residentialProxyUrl
+  if (url === '__none__' || url === 'none' || !url) return null
+  if (url.startsWith('http')) {
+    try {
+      return new ProxyAgent(url)
+    } catch {
+      return null
+    }
+  }
+  return null
+}
+
+/** Fetch with timeout. Aborts after ms. Uses undici for proxy support. */
+async function fetchWithTimeout(url, options = {}, ms = FETCH_TIMEOUT_MS) {
+  const ctrl = new AbortController()
+  const t = setTimeout(() => ctrl.abort(), ms)
+  const dispatcher = options.dispatcher ?? (options.useProxy !== false ? getProxyDispatcher() : null)
+  const fetchOpts = { ...options, signal: ctrl.signal }
+  if (dispatcher) fetchOpts.dispatcher = dispatcher
+  delete fetchOpts.useProxy
+  try {
+    const res = await undiciFetch(url, fetchOpts)
+    return res
+  } finally {
+    clearTimeout(t)
+  }
+}
+
+/** Fetch with retries for transient failures (5xx, 403, network, timeout). Uses Referer + User-Agent rotation on 403. */
+async function fetchWithRetry(url, options = {}, { maxRetries = FETCH_RETRIES, timeoutMs = FETCH_TIMEOUT_MS } = {}) {
+  let lastErr
+  const baseOpts = { ...options }
+  const baseHeaders = baseOpts.headers || {}
+  const referer = getRefererForUrl(url)
+  for (let i = 0; i <= maxRetries; i++) {
+    try {
+      const headers = { ...baseHeaders, Referer: referer || baseHeaders.Referer }
+      if (i > 0) headers['User-Agent'] = USER_AGENTS[i % USER_AGENTS.length]
+      const res = await fetchWithTimeout(url, { ...baseOpts, headers }, timeoutMs)
+      if (res.ok) return res
+      if (i === maxRetries) return res
+      const retryable = res.status >= 500 || res.status === 403
+      if (retryable) {
+        lastErr = new Error(res.status === 403 ? `Forbidden: ${res.status}` : `Server error: ${res.status}`)
+        const delay = res.status === 403 ? 1500 * (i + 1) : 800 * (i + 1)
+        await new Promise(r => setTimeout(r, delay))
+      } else {
+        return res
+      }
+    } catch (e) {
+      lastErr = e
+      if (i < maxRetries) await new Promise(r => setTimeout(r, 800 * (i + 1)))
+    }
+  }
+  throw lastErr
+}
+
+/** Scrape HTML listing page for article links. Supports card-based (ANI) or link-based (403 sites) modes. */
+async function scrapeHtmlListing(listingUrl, config = {}) {
+  const baseUrl = config.baseUrl || new URL(listingUrl).origin
+  const headers = {
+    ...FETCH_HEADERS,
+    Referer: getRefererForUrl(listingUrl),
+    Origin: new URL(listingUrl).origin,
+  }
+  const opts = { maxRetries: 3, timeoutMs: 18000 }
+  let res = await fetchWithRetry(listingUrl, { headers }, opts)
+  const fallbackUrls = config.fallbackUrls ?? null
+  if (!res.ok && fallbackUrls?.length) {
+    for (const alt of fallbackUrls) {
+      res = await fetchWithRetry(alt, { headers: { ...headers, Referer: getRefererForUrl(alt), Origin: new URL(alt).origin } }, opts)
+      if (res.ok) {
+        listingUrl = alt
+        break
+      }
+    }
+  }
+  if (!res.ok) throw new Error(`Listing fetch failed: ${res.status}`)
+  const html = await res.text()
+  const dom = parseHtmlWithJSDOM(html, listingUrl)
+  const doc = dom.window.document
+  const seen = new Set()
+  const items = []
+
+  if (config.linkSelector) {
+    const links = doc.querySelectorAll(config.linkSelector)
+    for (const a of links) {
+      const href = a.getAttribute?.('href') || a.href
+      if (!href) continue
+      const url = href.startsWith('http') ? href : new URL(href, baseUrl).href
+      if (!url.startsWith('http') || seen.has(url)) continue
+      const title = (a.textContent || '').trim()
+      if (!title || title.length < 10) continue
+      seen.add(url)
+      items.push({ title, url })
+    }
+    return items
+  }
+
+  const cardSel = config.cardSelector || '.card'
+  const titleSel = (config.titleSelector || 'h1.title').replace(/^\.card\s+/, '')
+  const urlSel = (config.urlSelector || "a[href^='/news']").replace(/^\.card\s+/, '')
+  const cards = doc.querySelectorAll(cardSel)
+
+  for (const card of cards) {
+    const titleEl = card.querySelector(titleSel)
+    const linkEl = card.querySelector(urlSel)
+    const href = linkEl?.getAttribute?.('href') || linkEl?.href
+    if (!href) continue
+    const url = href.startsWith('http') ? href : new URL(href, baseUrl).href
+    if (!url.startsWith('http') || seen.has(url)) continue
+    seen.add(url)
+    const title = titleEl?.textContent?.trim() || linkEl?.textContent?.trim() || 'Untitled'
+    items.push({ title, url })
+  }
+  return items
+}
+
+function loadData() {
+  const empty = () => ({ sources: [], articles: [], settings: {}, users: [], scrapeLogs: [], invites: [], userSourcePrefs: {} })
+  const parse = (raw) => {
+    const data = JSON.parse(raw)
+    return {
+      sources: Array.isArray(data.sources) ? data.sources : [],
+      articles: Array.isArray(data.articles) ? data.articles : [],
+      settings: data.settings && typeof data.settings === 'object' ? data.settings : {},
+      users: Array.isArray(data.users) ? data.users : [],
+      scrapeLogs: Array.isArray(data.scrapeLogs) ? data.scrapeLogs : [],
+      invites: Array.isArray(data.invites) ? data.invites : [],
+      userSourcePrefs: data.userSourcePrefs && typeof data.userSourcePrefs === 'object' ? data.userSourcePrefs : {},
+    }
+  }
+  if (!existsSync(DATA_FILE)) return empty()
+  try {
+    return parse(readFileSync(DATA_FILE, 'utf-8'))
+  } catch {
+    try {
+      const dir = dirname(DATA_FILE)
+      const files = readdirSync(dir).filter(f => f.startsWith('data.json.tmp.'))
+      for (const f of files.sort().reverse().slice(0, 3)) {
+        try {
+          return parse(readFileSync(join(dir, f), 'utf-8'))
+        } catch {}
+      }
+    } catch {}
+    console.error('[loadData] Corrupt data.json, using empty state')
+    return empty()
+  }
+}
+
+/** One-time migrations for known broken feed URLs */
+function runMigrations(data) {
+  let changed = false
+  const sources = data.sources || []
+  for (const s of sources) {
+    if (s.url && s.url.includes('bgr.in')) {
+      s.url = s.url.replace(/bgr\.in/g, 'bgr.com')
+      changed = true
+    }
+  }
+  return changed
+}
+
+function saveData(data) {
+  const toSave = {
+    sources: data.sources || [],
+    articles: data.articles || [],
+    settings: data.settings || {},
+    users: data.users || [],
+    scrapeLogs: data.scrapeLogs || [],
+    invites: data.invites || [],
+    userSourcePrefs: data.userSourcePrefs || {},
+  }
+  const tmp = DATA_FILE + '.tmp.' + Date.now()
+  try {
+    writeFileSync(tmp, JSON.stringify(toSave, null, 2), 'utf-8')
+    renameSync(tmp, DATA_FILE)
+  } catch (e) {
+    try { existsSync(tmp) && unlinkSync(tmp) } catch {}
+    throw e
+  }
+}
+
+const DEFAULT_WP_FIELD_MAP = [
+  { passId: 'full', label: 'Full', wpField: 'post_content' },
+  { passId: 'shortnews', label: 'Short', wpField: 'post_excerpt + metal_post_app_description' },
+  { passId: 'char120', label: 'Mobile desc', wpField: 'metal_post_short_description_mobile + metal_yoast_wpseo_metadesc' },
+  { passId: 'char65', label: 'Mobile title', wpField: 'metal_post_title_mobile' },
+  { passId: 'keywords', label: 'Focus kw', wpField: 'metal_yoast_wpseo_focuskw + tags_Input' },
+]
+
+function getConfig() {
+  const data = loadData()
+  const s = data.settings || {}
+  const sites = Array.isArray(s.wordpressSites) && s.wordpressSites.length > 0
+    ? s.wordpressSites
+    : (s.wordpressUrl || s.wordpressUser)
+      ? [{ id: 'default', label: 'Default', url: s.wordpressUrl || '', user: s.wordpressUser || '', password: s.wordpressPassword || '' }]
+      : []
+  const first = sites[0]
+  return {
+    openaiApiKey: process.env.OPENAI_API_KEY || s.openaiApiKey || '',
+    aiModel: s.aiModel || 'gpt-4o-mini',
+    wordpressSites: sites,
+    wordpressUrl: first?.url || process.env.WORDPRESS_URL || s.wordpressUrl || '',
+    wordpressUser: first?.user || process.env.WORDPRESS_USER || s.wordpressUser || '',
+    wordpressPassword: first?.password || process.env.WORDPRESS_PASSWORD || s.wordpressPassword || '',
+    autoPublishOnRewriteDone: !!s.autoPublishOnRewriteDone,
+    autoPublishStatus: s.autoPublishStatus || 'publish',
+    globalPrompt: s.globalPrompt ? String(s.globalPrompt).trim() || null : null,
+    dedupeHeadlinesAcrossSources: !!s.dedupeHeadlinesAcrossSources,
+    headlineSimilarityThreshold: Math.min(1, Math.max(0.5, parseFloat(s.headlineSimilarityThreshold) || 0.85)),
+    wpFieldMap: Array.isArray(s.wpFieldMap) && s.wpFieldMap.length > 0 ? s.wpFieldMap : DEFAULT_WP_FIELD_MAP,
+    wpCustomFields: Array.isArray(s.wpCustomFields) ? s.wpCustomFields : [],
+    teamName: s.teamName ? String(s.teamName).trim() : '',
+    teamDescription: s.teamDescription ? String(s.teamDescription).trim() : '',
+    environment: ['development', 'staging', 'production'].includes(s.environment) ? s.environment : 'development',
+    timezone: s.timezone ? String(s.timezone).trim() || 'UTC' : 'UTC',
+    logRetentionHours: Math.min(720, Math.max(24, parseInt(s.logRetentionHours, 10) || 72)),
+    residentialProxyUrl: process.env.RESIDENTIAL_PROXY_URL || (s.residentialProxyUrl === '__none__' ? '__none__' : (s.residentialProxyUrl ? String(s.residentialProxyUrl).trim() || null : null)),
+  }
+}
+
+function getWpSiteConfig(siteId) {
+  const cfg = getConfig()
+  if (siteId) {
+    const site = (cfg.wordpressSites || []).find(s => s.id === siteId)
+    if (site) return { wordpressUrl: site.url, wordpressUser: site.user, wordpressPassword: site.password }
+  }
+  return { wordpressUrl: cfg.wordpressUrl, wordpressUser: cfg.wordpressUser, wordpressPassword: cfg.wordpressPassword }
+}
+
+/** Returns headers for WordPress REST API calls. Use for all wp-json requests. */
+function wpAuthHeaders(username, password) {
+  const u = String(username || '').trim()
+  const p = String(password || '').trim().replace(/\s+/g, '')
+  return {
+    Authorization: 'Basic ' + Buffer.from(`${u}:${p}`).toString('base64'),
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+  }
+}
+
+const app = express()
+app.use(cors({ origin: true }))
+app.use(express.json())
+
+// Strip trailing slashes from /api paths (Next.js trailingSlash:true redirects /api/x -> /api/x/)
+app.use((req, res, next) => {
+  if (req.path.startsWith('/api') && req.path.length > 4 && req.path.endsWith('/')) {
+    req.url = req.path.slice(0, -1) + (req.url.slice(req.path.length) || '')
+  }
+  next()
+})
+
+// Health check - so /api and /api/health return valid JSON
+app.get('/api', (req, res) => {
+  res.json({ ok: true, message: 'ContentFlow API', version: '0.1.0' })
+})
+app.get('/api/health', (req, res) => {
+  res.json({ ok: true, status: 'running' })
+})
+
+/** Detailed status for frontend — what's working, what's down. Public, no auth. */
+app.get('/api/status', (req, res) => {
+  try {
+    const services = {
+      api: { ok: true, message: 'Running' },
+      data: { ok: false, message: 'Unknown' },
+      openai: { ok: false, configured: false, message: 'Not configured' },
+      wordpress: { ok: false, configured: false, message: 'Not configured' },
+    }
+    try {
+      const data = loadData()
+      services.data = { ok: true, message: 'Connected' }
+    } catch (e) {
+      services.data = { ok: false, message: (e && e.message) || 'Failed to read data' }
+    }
+    try {
+      const cfg = getConfig()
+      const hasOpenAi = !!(cfg.openaiApiKey && cfg.openaiApiKey.trim())
+      services.openai = {
+        ok: hasOpenAi,
+        configured: hasOpenAi,
+        message: hasOpenAi ? 'Configured' : 'Set API key in Settings',
+      }
+      const wpSites = cfg.wordpressSites || []
+      const hasWp = wpSites.some(s => s?.url && s?.user && s?.password)
+      services.wordpress = {
+        ok: hasWp,
+        configured: hasWp,
+        message: hasWp ? 'Configured' : 'Add site in Settings',
+      }
+    } catch (e) {
+      services.openai.message = (e && e.message) || 'Error'
+      services.wordpress.message = (e && e.message) || 'Error'
+    }
+    res.json({ ok: true, services })
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message || 'Status check failed' })
+  }
+})
+
+// ============ AUTH (public) ============
+
+app.post('/api/auth/register', async (req, res) => {
+  try {
+    const { email, password, name, inviteToken } = req.body || {}
+    const emailStr = (email || '').trim().toLowerCase()
+    const passwordStr = String(password || '')
+    const nameStr = (name || '').trim() || emailStr.split('@')[0]
+    const inviteTokenStr = (inviteToken || '').trim()
+
+    if (!emailStr || !passwordStr) {
+      return res.status(400).json({ error: 'Email and password are required' })
+    }
+    if (passwordStr.length < 6) {
+      return res.status(400).json({ error: 'Password must be at least 6 characters' })
+    }
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+    if (!emailRegex.test(emailStr)) {
+      return res.status(400).json({ error: 'Invalid email format' })
+    }
+
+    const data = loadData()
+    const users = data.users || []
+    if (users.some(u => (u.email || '').toLowerCase() === emailStr)) {
+      return res.status(400).json({ error: 'Email already registered' })
+    }
+
+    if (inviteTokenStr) {
+      const invite = (data.invites || []).find(i => i.token === inviteTokenStr && !i.usedAt)
+      if (!invite || (invite.email || '').toLowerCase() !== emailStr) {
+        return res.status(400).json({ error: 'Invalid or expired invite' })
+      }
+      const expiresAt = invite.expiresAt ? new Date(invite.expiresAt) : null
+      if (expiresAt && expiresAt < new Date()) {
+        return res.status(400).json({ error: 'Invite has expired' })
+      }
+    }
+
+    const passwordHash = await bcrypt.hash(passwordStr, 10)
+    const user = {
+      id: uuidv4(),
+      email: emailStr,
+      name: nameStr,
+      passwordHash,
+      createdAt: new Date().toISOString(),
+    }
+    users.push(user)
+    data.users = users
+    if (inviteTokenStr) {
+      const invite = (data.invites || []).find(i => i.token === inviteTokenStr)
+      if (invite) invite.usedAt = new Date().toISOString()
+    }
+    saveData(data)
+
+    const token = jwt.sign({ userId: user.id }, JWT_SECRET, { expiresIn: '7d' })
+    const isAdmin = users.length > 0 && users[0].id === user.id
+    res.json({
+      data: {
+        user: { id: user.id, email: user.email, name: user.name, isAdmin },
+        token,
+      },
+    })
+  } catch (err) {
+    console.error('[POST /api/auth/register]', err)
+    res.status(500).json({ error: err.message || 'Registration failed' })
+  }
+})
+
+app.get('/api/auth/invite/:token', (req, res) => {
+  try {
+    const token = (req.params.token || '').trim()
+    if (!token) return res.status(400).json({ data: { valid: false } })
+    const data = loadData()
+    const invite = (data.invites || []).find(i => i.token === token && !i.usedAt)
+    if (!invite) return res.json({ data: { valid: false } })
+    const expiresAt = invite.expiresAt ? new Date(invite.expiresAt) : null
+    if (expiresAt && expiresAt < new Date()) return res.json({ data: { valid: false } })
+    if ((data.users || []).some(u => (u.email || '').toLowerCase() === (invite.email || '').toLowerCase())) {
+      return res.json({ data: { valid: false } })
+    }
+    res.json({ data: { valid: true, email: invite.email } })
+  } catch (err) {
+    console.error('[GET /api/auth/invite/:token]', err)
+    res.status(500).json({ data: { valid: false } })
+  }
+})
+
+app.post('/api/auth/login', async (req, res) => {
+  try {
+    const { email, password } = req.body || {}
+    const emailStr = (email || '').trim().toLowerCase()
+    const passwordStr = String(password || '')
+
+    if (!emailStr || !passwordStr) {
+      return res.status(400).json({ error: 'Email and password are required' })
+    }
+
+    const data = loadData()
+    const user = (data.users || []).find(u => (u.email || '').toLowerCase() === emailStr)
+    if (!user || !user.passwordHash) {
+      return res.status(401).json({ error: 'Invalid email or password' })
+    }
+
+    const match = await bcrypt.compare(passwordStr, user.passwordHash)
+    if (!match) {
+      return res.status(401).json({ error: 'Invalid email or password' })
+    }
+
+    const token = jwt.sign({ userId: user.id }, JWT_SECRET, { expiresIn: '7d' })
+    const users = data.users || []
+    const isAdmin = users.length > 0 && users[0].id === user.id
+    res.json({
+      data: {
+        user: { id: user.id, email: user.email, name: user.name, isAdmin },
+        token,
+      },
+    })
+  } catch (err) {
+    console.error('[POST /api/auth/login]', err)
+    res.status(500).json({ error: err.message || 'Login failed' })
+  }
+})
+
+// ============ AUTH MIDDLEWARE ============
+
+const PUBLIC_PATHS = ['/api', '/api/health', '/api/status', '/api/auth/login', '/api/auth/register', '/api/auth/invite']
+
+function authMiddleware(req, res, next) {
+  if (PUBLIC_PATHS.some(p => req.path === p || req.path.startsWith(p + '/'))) {
+    return next()
+  }
+  const authHeader = req.headers.authorization
+  const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : null
+  if (!token) {
+    return res.status(401).json({ error: 'Authentication required' })
+  }
+  try {
+    const payload = jwt.verify(token, JWT_SECRET)
+    req.userId = payload.userId
+    next()
+  } catch {
+    return res.status(401).json({ error: 'Invalid or expired token' })
+  }
+}
+
+app.use('/api', authMiddleware)
+
+// ============ TEAM ============
+
+app.get('/api/team/users', (req, res) => {
+  try {
+    const data = loadData()
+    const users = (data.users || []).map(u => ({ id: u.id, email: u.email, name: u.name }))
+    res.json({ data: { users } })
+  } catch (err) {
+    console.error('[GET /api/team/users]', err)
+    res.status(500).json({ error: err.message || 'Failed to list users' })
+  }
+})
+
+app.get('/api/team/invites', (req, res) => {
+  try {
+    const data = loadData()
+    const now = new Date()
+    const invites = (data.invites || [])
+      .filter(i => !i.usedAt && (!i.expiresAt || new Date(i.expiresAt) > now))
+      .map(i => ({ email: i.email, token: i.token, createdAt: i.createdAt, expiresAt: i.expiresAt }))
+    res.json({ data: { invites } })
+  } catch (err) {
+    console.error('[GET /api/team/invites]', err)
+    res.status(500).json({ error: err.message || 'Failed to list invites' })
+  }
+})
+
+app.post('/api/team/invites', (req, res) => {
+  try {
+    const { email } = req.body || {}
+    const emailStr = (email || '').trim().toLowerCase()
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+    if (!emailStr || !emailRegex.test(emailStr)) {
+      return res.status(400).json({ error: 'Valid email is required' })
+    }
+    const data = loadData()
+    if ((data.users || []).some(u => (u.email || '').toLowerCase() === emailStr)) {
+      return res.status(400).json({ error: 'User already registered' })
+    }
+    const existing = (data.invites || []).find(i => !i.usedAt && (i.email || '').toLowerCase() === emailStr)
+    if (existing && (!existing.expiresAt || new Date(existing.expiresAt) > new Date())) {
+      const baseUrl = process.env.APP_URL || 'http://localhost:3000'
+      return res.json({
+        data: {
+          invite: { email: existing.email, token: existing.token, createdAt: existing.createdAt, expiresAt: existing.expiresAt },
+          inviteLink: `${baseUrl}/register?invite=${existing.token}`,
+        },
+      })
+    }
+    const token = uuidv4().replace(/-/g, '') + Date.now().toString(36)
+    const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000)
+    const invite = { email: emailStr, token, createdAt: new Date().toISOString(), expiresAt: expiresAt.toISOString() }
+    data.invites = data.invites || []
+    data.invites.push(invite)
+    saveData(data)
+    const baseUrl = process.env.APP_URL || 'http://localhost:3000'
+    res.json({
+      data: {
+        invite: { email: invite.email, token: invite.token, createdAt: invite.createdAt, expiresAt: invite.expiresAt },
+        inviteLink: `${baseUrl}/register?invite=${invite.token}`,
+      },
+    })
+  } catch (err) {
+    console.error('[POST /api/team/invites]', err)
+    res.status(500).json({ error: err.message || 'Failed to create invite' })
+  }
+})
+
+app.delete('/api/team/invites/:token', (req, res) => {
+  try {
+    const token = (req.params.token || '').trim()
+    if (!token) return res.status(400).json({ error: 'Token required' })
+    const data = loadData()
+    const invite = (data.invites || []).find(i => i.token === token)
+    if (!invite) return res.status(404).json({ error: 'Invite not found' })
+    invite.usedAt = new Date().toISOString()
+    saveData(data)
+    res.json({ data: { ok: true } })
+  } catch (err) {
+    console.error('[DELETE /api/team/invites/:token]', err)
+    res.status(500).json({ error: err.message || 'Failed to revoke invite' })
+  }
+})
+
+// ============ AUTH (protected) ============
+
+app.get('/api/auth/me', (req, res) => {
+  try {
+    const data = loadData()
+    const user = (data.users || []).find(u => u.id === req.userId)
+    if (!user) {
+      return res.status(404).json({ error: 'User not found' })
+    }
+    const users = data.users || []
+    const isAdmin = users.length > 0 && users[0].id === user.id
+    res.json({
+      data: { user: { id: user.id, email: user.email, name: user.name, isAdmin } },
+    })
+  } catch (err) {
+    console.error('[GET /api/auth/me]', err)
+    res.status(500).json({ error: err.message || 'Failed to get user' })
+  }
+})
+
+app.patch('/api/auth/me', async (req, res) => {
+  try {
+    const { name } = req.body || {}
+    const nameStr = typeof name === 'string' ? name.trim() : ''
+    const data = loadData()
+    const user = (data.users || []).find(u => u.id === req.userId)
+    if (!user) {
+      return res.status(404).json({ error: 'User not found' })
+    }
+    if (nameStr) user.name = nameStr
+    saveData(data)
+    res.json({
+      data: { user: { id: user.id, email: user.email, name: user.name } },
+    })
+  } catch (err) {
+    console.error('[PATCH /api/auth/me]', err)
+    res.status(500).json({ error: err.message || 'Failed to update profile' })
+  }
+})
+
+app.put('/api/auth/password', async (req, res) => {
+  try {
+    const { currentPassword, newPassword } = req.body || {}
+    const currentStr = String(currentPassword || '')
+    const newStr = String(newPassword || '')
+    if (!currentStr || !newStr) {
+      return res.status(400).json({ error: 'Current and new password are required' })
+    }
+    if (newStr.length < 6) {
+      return res.status(400).json({ error: 'New password must be at least 6 characters' })
+    }
+    const data = loadData()
+    const user = (data.users || []).find(u => u.id === req.userId)
+    if (!user || !user.passwordHash) {
+      return res.status(404).json({ error: 'User not found' })
+    }
+    const match = await bcrypt.compare(currentStr, user.passwordHash)
+    if (!match) {
+      return res.status(401).json({ error: 'Current password is incorrect' })
+    }
+    user.passwordHash = await bcrypt.hash(newStr, 10)
+    saveData(data)
+    res.json({ data: { ok: true } })
+  } catch (err) {
+    console.error('[PUT /api/auth/password]', err)
+    res.status(500).json({ error: err.message || 'Failed to change password' })
+  }
+})
+
+// ============ SETTINGS ============
+
+function maskKey(key) {
+  if (!key || typeof key !== 'string') return ''
+  if (key.length <= 8) return '••••'
+  return key.slice(0, 8) + '••••' + key.slice(-4)
+}
+
+app.get('/api/settings', (req, res) => {
+  try {
+    const cfg = getConfig()
+    const sites = (cfg.wordpressSites || []).map(s => ({
+      id: s.id,
+      label: s.label || s.url || 'Site',
+      url: s.url,
+      configured: !!(s.user && s.password),
+    }))
+    res.json({
+      data: {
+        openai: { configured: !!cfg.openaiApiKey, keyMask: maskKey(cfg.openaiApiKey) },
+        aiModel: cfg.aiModel,
+        wordpress: { url: cfg.wordpressUrl, configured: !!(cfg.wordpressUser && cfg.wordpressPassword) },
+        wordpressSites: sites,
+        wpCustomFields: cfg.wpCustomFields || [],
+        autoPublishOnRewriteDone: cfg.autoPublishOnRewriteDone,
+        autoPublishStatus: cfg.autoPublishStatus,
+        globalPrompt: cfg.globalPrompt || '',
+        dedupeHeadlinesAcrossSources: cfg.dedupeHeadlinesAcrossSources,
+        headlineSimilarityThreshold: cfg.headlineSimilarityThreshold,
+        wpFieldMap: cfg.wpFieldMap,
+        teamName: cfg.teamName || '',
+        teamDescription: cfg.teamDescription || '',
+        environment: cfg.environment || 'development',
+        timezone: cfg.timezone || 'UTC',
+        logRetentionHours: cfg.logRetentionHours || 72,
+        residentialProxyUrl: cfg.residentialProxyUrl && cfg.residentialProxyUrl !== '__none__' ? '••••' + (cfg.residentialProxyUrl.slice(-4) || '') : null,
+        residentialProxyConfigured: !!cfg.residentialProxyUrl && cfg.residentialProxyUrl !== '__none__',
+        residentialProxyDisabled: cfg.residentialProxyUrl === '__none__',
+      },
+    })
+  } catch (err) {
+    console.error('[GET /api/settings]', err)
+    res.status(500).json({ error: err.message || 'Failed to load settings' })
+  }
+})
+
+app.put('/api/settings', (req, res) => {
+  try {
+    const { openaiApiKey, aiModel, wordpressUrl, wordpressUser, wordpressPassword, wordpressSites, wpCustomFields, autoPublishOnRewriteDone, autoPublishStatus, globalPrompt, dedupeHeadlinesAcrossSources, headlineSimilarityThreshold, wpFieldMap, teamName, teamDescription, environment, timezone, logRetentionHours, residentialProxyUrl } = req.body || {}
+    const data = loadData()
+    const s = data.settings || {}
+    if (openaiApiKey !== undefined) s.openaiApiKey = String(openaiApiKey).trim() || null
+    if (aiModel !== undefined) s.aiModel = String(aiModel).trim() || 'gpt-4o-mini'
+    if (wordpressUrl !== undefined) s.wordpressUrl = String(wordpressUrl).trim() || null
+    if (wordpressUser !== undefined) s.wordpressUser = String(wordpressUser).trim() || null
+    if (wordpressPassword !== undefined) s.wordpressPassword = String(wordpressPassword) || null
+    if (wordpressSites !== undefined && Array.isArray(wordpressSites)) {
+      const existing = Array.isArray(s.wordpressSites) ? s.wordpressSites : []
+      s.wordpressSites = wordpressSites
+        .filter(site => site && (site.url || site.user))
+        .map((site, i) => {
+          const existingSite = existing.find(e => e.id === (site.id || `site-${i}`))
+          const pwd = String(site.password || '').trim()
+          const usr = String(site.user || '').trim()
+          return {
+            id: site.id || `site-${i}`,
+            label: String(site.label || site.url || 'Site').trim() || `Site ${i + 1}`,
+            url: String(site.url || '').trim(),
+            user: usr || (existingSite?.user || ''),
+            password: pwd || (existingSite?.password || ''),
+          }
+        })
+    }
+    if (wpCustomFields !== undefined && Array.isArray(wpCustomFields)) {
+      s.wpCustomFields = wpCustomFields
+        .filter(f => f && f.key)
+        .map(f => ({ key: String(f.key).trim(), value: String(f.value ?? '').trim() }))
+    }
+    if (autoPublishOnRewriteDone !== undefined) s.autoPublishOnRewriteDone = !!autoPublishOnRewriteDone
+    if (autoPublishStatus !== undefined) {
+      const v = String(autoPublishStatus).toLowerCase()
+      s.autoPublishStatus = ['draft', 'schedule', 'publish'].includes(v) ? v : 'publish'
+    }
+    if (globalPrompt !== undefined) s.globalPrompt = globalPrompt ? String(globalPrompt).trim() || null : null
+    if (dedupeHeadlinesAcrossSources !== undefined) s.dedupeHeadlinesAcrossSources = !!dedupeHeadlinesAcrossSources
+    if (headlineSimilarityThreshold !== undefined) {
+      const t = parseFloat(headlineSimilarityThreshold)
+      s.headlineSimilarityThreshold = isNaN(t) ? 0.85 : Math.min(1, Math.max(0.5, t))
+    }
+    if (wpFieldMap !== undefined && Array.isArray(wpFieldMap)) {
+      s.wpFieldMap = wpFieldMap.filter(m => m && m.passId && m.label && m.wpField)
+    }
+    if (teamName !== undefined) s.teamName = String(teamName).trim() || ''
+    if (teamDescription !== undefined) s.teamDescription = String(teamDescription).trim() || ''
+    if (environment !== undefined) {
+      const env = String(environment).toLowerCase()
+      s.environment = ['development', 'staging', 'production'].includes(env) ? env : 'development'
+    }
+    if (timezone !== undefined) s.timezone = String(timezone).trim() || 'UTC'
+    if (logRetentionHours !== undefined) {
+      const h = parseInt(logRetentionHours, 10)
+      s.logRetentionHours = isNaN(h) ? 72 : Math.min(720, Math.max(24, h))
+    }
+    if (residentialProxyUrl !== undefined) s.residentialProxyUrl = residentialProxyUrl ? String(residentialProxyUrl).trim() || null : null
+    data.settings = s
+    saveData(data)
+    const cfg = getConfig()
+    const sites = (cfg.wordpressSites || []).map(s => ({ id: s.id, label: s.label, url: s.url, configured: !!(s.user && s.password) }))
+    res.json({
+      data: {
+        openai: { configured: !!cfg.openaiApiKey, keyMask: maskKey(cfg.openaiApiKey) },
+        aiModel: cfg.aiModel,
+        wordpress: { url: cfg.wordpressUrl, configured: !!(cfg.wordpressUser && cfg.wordpressPassword) },
+        wordpressSites: sites,
+        wpCustomFields: cfg.wpCustomFields,
+        wpFieldMap: cfg.wpFieldMap,
+        teamName: cfg.teamName || '',
+        teamDescription: cfg.teamDescription || '',
+        environment: cfg.environment || 'development',
+        timezone: cfg.timezone || 'UTC',
+        logRetentionHours: cfg.logRetentionHours || 72,
+        residentialProxyUrl: cfg.residentialProxyUrl && cfg.residentialProxyUrl !== '__none__' ? '••••' + (cfg.residentialProxyUrl.slice(-4) || '') : null,
+        residentialProxyConfigured: !!cfg.residentialProxyUrl && cfg.residentialProxyUrl !== '__none__',
+        residentialProxyDisabled: cfg.residentialProxyUrl === '__none__',
+      },
+    })
+  } catch (err) {
+    console.error('[PUT /api/settings]', err)
+    res.status(500).json({ error: err.message || 'Failed to save settings' })
+  }
+})
+
+app.post('/api/settings/wordpress/test', async (req, res) => {
+  try {
+    const body = req.body || {}
+    const cfg = getConfig()
+    const siteCfg = body.siteId ? getWpSiteConfig(body.siteId) : null
+    let wpUrl = (body.url || siteCfg?.wordpressUrl || cfg.wordpressUrl || '').trim().replace(/\/$/, '')
+    const wpUser = body.user || siteCfg?.wordpressUser || cfg.wordpressUser
+    const wpPass = body.password || siteCfg?.wordpressPassword || cfg.wordpressPassword
+    if (!wpUrl) {
+      return res.status(400).json({ error: 'WordPress URL required' })
+    }
+    if (!wpUser || !wpPass) {
+      return res.status(400).json({ error: 'WordPress username and password required' })
+    }
+    const wpHeaders = { ...wpAuthHeaders(wpUser, wpPass), 'User-Agent': 'ContentFlow/1.0' }
+    const urlsToTry = [
+      `${wpUrl}/wp-json/wp/v2/users/me`,
+      `${wpUrl}/?rest_route=/wp/v2/users/me`,
+      `${wpUrl}/index.php?rest_route=/wp/v2/users/me`,
+    ]
+    let testRes = null
+    for (const url of urlsToTry) {
+      testRes = await fetch(url, { headers: wpHeaders, redirect: 'follow' })
+      const ct = testRes.headers.get('content-type') || ''
+      if (testRes.ok && ct.includes('application/json')) {
+        break
+      }
+      if (testRes.status >= 300 && testRes.status < 400) {
+        return res.status(400).json({ error: `WordPress redirects (${testRes.status}). Use the exact site URL without trailing slash, e.g. https://yoursite.com` })
+      }
+    }
+    const contentType = testRes.headers.get('content-type') || ''
+    let json
+    try {
+      json = await testRes.json()
+    } catch {
+      if (contentType.includes('text/html')) {
+        return res.status(400).json({
+          error: 'WordPress returned HTML instead of JSON. Try: (1) Open ' + wpUrl + '/wp-json/ in a browser — it must show JSON, not a login page. (2) Settings → Permalinks → use "Post name", not "Plain". (3) Disable plugins that block REST API. (4) Try URL with/without www.',
+        })
+      }
+      return res.status(400).json({ error: `Could not read response (${testRes.status}). Check ${wpUrl}/wp-json/ in a browser — it should show JSON.` })
+    }
+    if (json.code) {
+      return res.status(401).json({ error: json.message || 'Invalid credentials' })
+    }
+    if (!testRes.ok) {
+      return res.status(400).json({ error: json.message || `WordPress returned ${testRes.status}` })
+    }
+    res.json({ data: { ok: true, user: json.name || json.slug } })
+  } catch (err) {
+    console.error('[POST /api/settings/wordpress/test]', err)
+    res.status(500).json({ error: err.message || 'Connection failed' })
+  }
+})
+
+/** Detailed REST API check — returns status of each endpoint. */
+app.post('/api/settings/wordpress/check-rest-api', async (req, res) => {
+  try {
+    const body = req.body || {}
+    const cfg = body.siteId ? getWpSiteConfig(body.siteId) : getConfig()
+    const wpUrl = (cfg.wordpressUrl || '').trim().replace(/\/$/, '')
+    const wpUser = cfg.wordpressUser || ''
+    const wpPass = cfg.wordpressPassword || ''
+    if (!wpUrl || !wpUser || !wpPass) {
+      return res.status(400).json({ error: 'WordPress URL and credentials required' })
+    }
+    const headers = { ...wpAuthHeaders(wpUser, wpPass), 'User-Agent': 'ContentFlow/1.0' }
+
+    const checks = []
+
+    const runCheck = async (name, url, expectArray = false) => {
+      try {
+        const fetchRes = await fetch(url, { headers, redirect: 'follow' })
+        const ct = fetchRes.headers.get('content-type') || ''
+        let body
+        try {
+          body = ct.includes('application/json') ? await fetchRes.json() : await fetchRes.text()
+        } catch {
+          body = await fetchRes.text()
+        }
+        const isJson = typeof body === 'object'
+        const errMsg = isJson && body?.message ? body.message : (typeof body === 'string' && body.length < 200 ? body : null)
+        if (fetchRes.ok) {
+          const count = Array.isArray(body) ? body.length : (body?.id ? 1 : 0)
+          return { name, url, ok: true, status: fetchRes.status, message: expectArray ? `OK (${count} items)` : 'OK', details: isJson && body?.name ? `User: ${body.name}` : undefined }
+        }
+        return { name, url, ok: false, status: fetchRes.status, message: errMsg || `HTTP ${fetchRes.status}` }
+      } catch (e) {
+        return { name, url, ok: false, message: (e && e.message) || 'Request failed' }
+      }
+    }
+
+    const base = `${wpUrl}/wp-json`
+    checks.push(await runCheck('REST API root', `${base}/`))
+    checks.push(await runCheck('Auth (users/me)', `${base}/wp/v2/users/me`))
+    checks.push(await runCheck('Categories', `${base}/wp/v2/categories?per_page=5`, true))
+    checks.push(await runCheck('Tags', `${base}/wp/v2/tags?per_page=5`, true))
+    checks.push(await runCheck('Users', `${base}/wp/v2/users?per_page=5`, true))
+
+    const allOk = checks.every(c => c.ok)
+    res.json({ data: { ok: allOk, checks, wpUrl } })
+  } catch (err) {
+    console.error('[POST /api/settings/wordpress/check-rest-api]', err)
+    res.status(500).json({ error: err.message || 'Check failed' })
+  }
+})
+
+// ============ SOURCES ============
+
+function getUserSourcePref(data, userId, sourceId) {
+  const prefs = data.userSourcePrefs || {}
+  const userPrefs = prefs[userId]
+  if (!userPrefs || !userPrefs[sourceId]) return null
+  return userPrefs[sourceId]
+}
+
+function isSourceActiveForCron(source, data) {
+  if (source.isBlocked) return false
+  const prefs = data.userSourcePrefs || {}
+  const hasAnyUserPrefs = Object.keys(prefs).some(uid => prefs[uid] && typeof prefs[uid][source.id] === 'object')
+  if (!hasAnyUserPrefs) return !!source.isActive
+  const anyUserActive = Object.keys(prefs).some(uid => {
+    const p = prefs[uid] && prefs[uid][source.id]
+    return p && p.isActive === true
+  })
+  return anyUserActive || !!source.isActive
+}
+
+app.get('/api/sources', (req, res) => {
+  try {
+    const data = loadData()
+    const userId = req.userId
+    const sources = (data.sources || []).map(s => {
+      const pref = userId ? getUserSourcePref(data, userId, s.id) : null
+      const customPrompt = pref?.customPrompt !== undefined ? pref.customPrompt : s.customPrompt
+      const isActive = pref?.isActive !== undefined ? pref.isActive : s.isActive
+      return {
+        ...s,
+        customPrompt,
+        isActive,
+        counts: countArticlesBySource(data.articles || [], s.id),
+      }
+    })
+    res.json({ data: sources })
+  } catch (err) {
+    console.error('[GET /api/sources]', err)
+    res.status(500).json({ error: err.message || 'Failed to load sources' })
+  }
+})
+
+/** Detect feed format: RSS/ATOM, JSON_FEED, or HTML. Helps ensure library items use correct type. */
+app.post('/api/sources/validate-url', async (req, res) => {
+  try {
+    const { url } = req.body || {}
+    const u = (url || '').trim()
+    if (!u || !u.startsWith('http')) {
+      return res.status(400).json({ error: 'Valid URL required' })
+    }
+    const resFetch = await fetchWithTimeout(u, { headers: FETCH_HEADERS }, 12000)
+    if (!resFetch.ok) {
+      return res.json({ ok: false, type: null, error: `Fetch failed: ${resFetch.status}` })
+    }
+    const contentType = (resFetch.headers.get('content-type') || '').toLowerCase()
+    const raw = await resFetch.text()
+
+    // JSON Feed: JSON with items array
+    if (contentType.includes('json') || raw.trim().startsWith('{')) {
+      try {
+        const json = JSON.parse(raw)
+        if (Array.isArray(json.items) && json.items.length > 0) {
+          return res.json({ ok: true, type: 'JSON_FEED' })
+        }
+      } catch {
+        // not valid JSON feed
+      }
+    }
+
+    // RSS / ATOM: XML feed
+    if (contentType.includes('xml') || raw.trim().startsWith('<?xml') || raw.trim().startsWith('<rss') || raw.trim().startsWith('<feed')) {
+      try {
+        const feed = await parser.parseString(raw)
+        if (feed?.items?.length) {
+          return res.json({ ok: true, type: 'RSS' })
+        }
+      } catch {
+        // not valid RSS/ATOM
+      }
+    }
+
+    // HTML: listing page (requires htmlListingConfig for scraping)
+    if (contentType.includes('html') || raw.trim().toLowerCase().startsWith('<!doctype') || raw.trim().startsWith('<html')) {
+      return res.json({ ok: true, type: 'HTML_LISTING', note: 'Requires htmlListingConfig for scraping' })
+    }
+
+    return res.json({ ok: false, type: null, error: 'Feed not recognized as RSS, ATOM, JSON Feed, or HTML' })
+  } catch (err) {
+    const msg = err.name === 'AbortError' ? 'Request timed out' : (err.message || 'Validation failed')
+    res.status(500).json({ error: msg })
+  }
+})
+
+/** Built-in fallback for known RSS URLs that often 403. Used when source has no fallbackUrl. */
+const RSS_FALLBACK_MAP = {
+  'https://navbharattimes.indiatimes.com/rssfeedsdefault.cms': { url: 'https://navbharattimes.indiatimes.com/', config: { baseUrl: 'https://navbharattimes.indiatimes.com', linkSelector: 'a[href*="/articleshow/"], a[href*="/liveblog/"]' } },
+  'https://www.news18.com/commonfeeds/v1/eng/rss/india.xml': { url: 'https://www.news18.com/india/', config: { baseUrl: 'https://www.news18.com', linkSelector: 'a[href*="news18.com"][href$=".html"]' } },
+  'https://www.news18.com/commonfeeds/v1/eng/rss/politics.xml': { url: 'https://www.news18.com/politics/', config: { baseUrl: 'https://www.news18.com', linkSelector: 'a[href*="news18.com"][href$=".html"]' } },
+  'https://www.news18.com/commonfeeds/v1/eng/rss/business.xml': { url: 'https://www.news18.com/business/', config: { baseUrl: 'https://www.news18.com', linkSelector: 'a[href*="news18.com"][href$=".html"]' } },
+  'https://www.news18.com/commonfeeds/v1/eng/rss/cricket.xml': { url: 'https://www.news18.com/cricket/', config: { baseUrl: 'https://www.news18.com', linkSelector: 'a[href*="news18.com"][href$=".html"]' } },
+  'https://www.news18.com/commonfeeds/v1/eng/rss/tech.xml': { url: 'https://www.news18.com/tech/', config: { baseUrl: 'https://www.news18.com', linkSelector: 'a[href*="news18.com"][href$=".html"]' } },
+  'https://www.news18.com/commonfeeds/v1/eng/rss/entertainment.xml': { url: 'https://www.news18.com/entertainment/', config: { baseUrl: 'https://www.news18.com', linkSelector: 'a[href*="news18.com"][href$=".html"]' } },
+}
+
+app.post('/api/sources', (req, res) => {
+  try {
+    const { name, url, type, maxPerRun, cronSchedule, htmlListingConfig, fallbackUrl, fallbackHtmlListingConfig, customPrompt, defaultOutputLanguage, channel, category } = req.body
+    if (!name || !url || !type) {
+      return res.status(400).json({ error: 'name, url, and type are required' })
+    }
+    const data = loadData()
+    const source = {
+    id: uuidv4(),
+    name: String(name).trim(),
+    url: String(url).trim(),
+    type: type,
+    htmlListingConfig: type === 'HTML_LISTING' && htmlListingConfig ? htmlListingConfig : undefined,
+    fallbackUrl: fallbackUrl ? String(fallbackUrl).trim() || null : null,
+    fallbackHtmlListingConfig: fallbackUrl && fallbackHtmlListingConfig ? fallbackHtmlListingConfig : null,
+    customPrompt: customPrompt ? String(customPrompt).trim() || null : null,
+    defaultOutputLanguage: defaultOutputLanguage || null,
+    channel: channel ? String(channel).trim() || null : null,
+    category: category ? String(category).trim() || null : null,
+    isActive: true,
+    isBlocked: false,
+    blockedReason: null,
+    cronSchedule: (cronSchedule === '' || cronSchedule === null) ? '' : (cronSchedule || '0 */6 * * *'),
+    lastScrapedAt: null,
+    maxPerRun: Math.min(100, Math.max(1, parseInt(maxPerRun) || 20)),
+    failCount: 0,
+    createdAt: new Date().toISOString(),
+  }
+    if (!data.sources) data.sources = []
+    data.sources.push(source)
+    saveData(data)
+    refreshCronJobs()
+    res.status(201).json({ data: source })
+  } catch (err) {
+    console.error('[POST /api/sources]', err)
+    res.status(500).json({ error: err.message || 'Failed to create source' })
+  }
+})
+
+app.put('/api/sources/:id', (req, res) => {
+  try {
+    const data = loadData()
+    const sources = data.sources || []
+    const idx = sources.findIndex(s => s.id === req.params.id)
+    if (idx === -1) return res.status(404).json({ error: 'Source not found' })
+  const { name, url, type, maxPerRun, cronSchedule, isActive, isBlocked, blockedReason, fallbackUrl, fallbackHtmlListingConfig, customPrompt, defaultOutputLanguage, channel, category } = req.body
+    if (name !== undefined) sources[idx].name = String(name).trim()
+    if (url !== undefined) sources[idx].url = String(url).trim()
+    if (type !== undefined) sources[idx].type = type
+    if (fallbackUrl !== undefined) {
+      sources[idx].fallbackUrl = fallbackUrl ? String(fallbackUrl).trim() || null : null
+      if (!sources[idx].fallbackUrl) sources[idx].fallbackHtmlListingConfig = null
+    }
+    if (fallbackHtmlListingConfig !== undefined) sources[idx].fallbackHtmlListingConfig = sources[idx].fallbackUrl && fallbackHtmlListingConfig ? fallbackHtmlListingConfig : null
+    if (maxPerRun !== undefined) sources[idx].maxPerRun = Math.min(100, Math.max(1, parseInt(maxPerRun) || 20))
+    if (cronSchedule !== undefined) sources[idx].cronSchedule = typeof cronSchedule === 'string' ? cronSchedule.trim() : ''
+    if (isActive !== undefined) sources[idx].isActive = !!isActive
+    if (customPrompt !== undefined) sources[idx].customPrompt = customPrompt ? String(customPrompt).trim() || null : null
+    if (defaultOutputLanguage !== undefined) sources[idx].defaultOutputLanguage = defaultOutputLanguage || null
+    if (channel !== undefined) sources[idx].channel = channel ? String(channel).trim() || null : null
+    if (category !== undefined) sources[idx].category = category ? String(category).trim() || null : null
+    if (isBlocked !== undefined) {
+      sources[idx].isBlocked = !!isBlocked
+      sources[idx].blockedReason = isBlocked ? (sources[idx].blockedReason || null) : null
+      if (!isBlocked) sources[idx].failCount = 0
+    }
+    if (blockedReason !== undefined) sources[idx].blockedReason = blockedReason ? String(blockedReason).trim() || null : null
+    saveData(data)
+    refreshCronJobs()
+    res.json({ data: sources[idx] })
+  } catch (err) {
+    console.error('[PUT /api/sources/:id]', err)
+    res.status(500).json({ error: err.message || 'Failed to update source' })
+  }
+})
+
+app.patch('/api/sources/:id/prefs', (req, res) => {
+  try {
+    const data = loadData()
+    const sources = data.sources || []
+    const source = sources.find(s => s.id === req.params.id)
+    if (!source) return res.status(404).json({ error: 'Source not found' })
+    const { customPrompt, isActive } = req.body || {}
+    const userId = req.userId
+    if (!userId) return res.status(401).json({ error: 'Authentication required' })
+    data.userSourcePrefs = data.userSourcePrefs || {}
+    if (!data.userSourcePrefs[userId]) data.userSourcePrefs[userId] = {}
+    if (!data.userSourcePrefs[userId][req.params.id]) data.userSourcePrefs[userId][req.params.id] = {}
+    const p = data.userSourcePrefs[userId][req.params.id]
+    if (customPrompt !== undefined) p.customPrompt = customPrompt ? String(customPrompt).trim() || null : null
+    if (isActive !== undefined) p.isActive = !!isActive
+    saveData(data)
+    refreshCronJobs()
+    const pref = getUserSourcePref(data, userId, req.params.id)
+    res.json({
+      data: {
+        customPrompt: pref?.customPrompt !== undefined ? pref.customPrompt : source.customPrompt,
+        isActive: pref?.isActive !== undefined ? pref.isActive : source.isActive,
+      },
+    })
+  } catch (err) {
+    console.error('[PATCH /api/sources/:id/prefs]', err)
+    res.status(500).json({ error: err.message || 'Failed to update prefs' })
+  }
+})
+
+app.delete('/api/sources/:id', (req, res) => {
+  try {
+    const data = loadData()
+    const sources = data.sources || []
+    const articles = data.articles || []
+    const idx = sources.findIndex(s => s.id === req.params.id)
+    if (idx === -1) return res.status(404).json({ error: 'Source not found' })
+    sources.splice(idx, 1)
+    data.articles = articles.filter(a => a && a.sourceId !== req.params.id)
+    saveData(data)
+    refreshCronJobs()
+    res.json({ success: true })
+  } catch (err) {
+    console.error('[DELETE /api/sources/:id]', err)
+    res.status(500).json({ error: err.message || 'Failed to delete source' })
+  }
+})
+
+app.post('/api/sources/:id/trigger', async (req, res) => {
+  const data = loadData()
+  const source = data.sources.find(s => s.id === req.params.id)
+  if (!source) return res.status(404).json({ error: 'Source not found' })
+  if (source.isBlocked) return res.status(400).json({ error: 'Source is blocked' })
+
+  const cfg = getConfig()
+  const dedupeAcrossSources = cfg.dedupeHeadlinesAcrossSources
+  const similarityThreshold = cfg.headlineSimilarityThreshold
+
+  try {
+    let items = []
+    let duplicatesSkipped = 0
+    const articles = data.articles || []
+    const existingUrls = new Set(articles.map(a => normalizeArticleUrl(a?.url)).filter(Boolean))
+    const existingHeadlinesBySource = new Map()
+    const allHeadlinesForSimilarity = [] // [{ title }] when dedupeAcrossSources
+    for (const a of articles) {
+      if (!a?.sourceId || !a?.title) continue
+      const norm = normalizeHeadline(a.title)
+      if (!norm) continue
+      if (!existingHeadlinesBySource.has(a.sourceId)) existingHeadlinesBySource.set(a.sourceId, new Set())
+      existingHeadlinesBySource.get(a.sourceId).add(norm)
+      if (dedupeAcrossSources) allHeadlinesForSimilarity.push({ title: a.title })
+    }
+    const sourceHeadlines = existingHeadlinesBySource.get(source.id) || new Set()
+    const maxRun = Math.min(100, Math.max(1, source.maxPerRun || 20))
+
+    const isDuplicate = (url, title) => {
+      const normUrl = normalizeArticleUrl(url)
+      if (!normUrl || existingUrls.has(normUrl)) return true
+      const normTitle = normalizeHeadline(title)
+      if (!normTitle) return false
+      if (sourceHeadlines.has(normTitle)) return true
+      if (dedupeAcrossSources && allHeadlinesForSimilarity.length > 0) {
+        for (const { title: existing } of allHeadlinesForSimilarity) {
+          if (headlineSimilarity(title, existing) >= similarityThreshold) return true
+        }
+      }
+      return false
+    }
+    const markSeen = (url, title) => {
+      const normUrl = normalizeArticleUrl(url)
+      if (normUrl) existingUrls.add(normUrl)
+      const normTitle = normalizeHeadline(title)
+      if (normTitle) sourceHeadlines.add(normTitle)
+      if (dedupeAcrossSources && title) allHeadlinesForSimilarity.push({ title })
+    }
+
+    if (source.type === 'HTML_LISTING') {
+      const listingUrls = source.url.split(/[,\s]+/).map(u => u.trim()).filter(Boolean)
+      const config = source.htmlListingConfig || {}
+      for (const listingUrl of listingUrls) {
+        if (items.length >= maxRun) break
+        const scraped = await scrapeHtmlListing(listingUrl, config)
+        for (const item of scraped) {
+          if (items.length >= maxRun) break
+          if (isDuplicate(item.url, item.title)) {
+            duplicatesSkipped++
+          } else {
+            items.push(item)
+            markSeen(item.url, item.title)
+          }
+        }
+      }
+    } else if (source.type === 'JSON_FEED') {
+      const res = await fetchWithRetry(source.url, { headers: FETCH_HEADERS }, { maxRetries: 1, timeoutMs: 15000 })
+      if (!res.ok) throw new Error(`JSON Feed fetch failed: ${res.status}`)
+      const raw = await res.text()
+      const json = JSON.parse(raw)
+      if (!Array.isArray(json.items)) throw new Error('Feed not recognized as JSON Feed (missing items array)')
+      const feedTitle = json.title || source.name || null
+      const feedItems = json.items.slice(0, maxRun)
+      for (const item of feedItems) {
+        const link = (item.url || item.external_url || '').trim()
+        const title = (item.title || 'Untitled').trim()
+        if (!link || !link.startsWith('http')) continue
+        if (isDuplicate(link, title)) {
+          duplicatesSkipped++
+          continue
+        }
+        const content = item.content_html || item.content_text || item.summary || ''
+        const desc = (item.summary || content || '').replace(/<[^>]+>/g, '').slice(0, 500) || null
+        const author = Array.isArray(item.authors) && item.authors[0] ? item.authors[0].name : null
+        items.push({
+          title,
+          url: link,
+          description: desc,
+          author,
+          publishedAt: item.date_published || null,
+          image: item.image || (item.attachments?.[0]?.url) || null,
+          siteName: feedTitle,
+        })
+        markSeen(link, title)
+      }
+    } else {
+      let rssFailed = false
+      let rssErr = null
+      try {
+        const res = await fetchWithRetry(source.url, { headers: RSS_FETCH_HEADERS }, { maxRetries: 2, timeoutMs: 22000 })
+        if (!res.ok) {
+          rssErr = new Error(`RSS fetch failed: ${res.status}`)
+          throw rssErr
+        }
+        const raw = await res.text()
+        const head = raw.trim().toLowerCase().slice(0, 100)
+        if (head.startsWith('<!doctype') || head.startsWith('<html')) {
+          rssErr = new Error('Feed returned HTML instead of RSS. This URL may be broken or blocked.')
+          throw rssErr
+        }
+        let feed
+        try {
+          feed = await parser.parseString(raw)
+        } catch (parseErr) {
+          rssErr = new Error(parseErr.message?.includes('parse XML') ? 'Feed returned invalid or non-XML content. This URL may be broken.' : (parseErr.message || 'Failed to parse feed'))
+          throw rssErr
+        }
+        const feedItems = (feed.items || []).slice(0, maxRun)
+        for (const item of feedItems) {
+          const link = extractArticleUrl(item)
+          const title = (item.title || 'Untitled').trim()
+          if (!link) continue
+          if (isDuplicate(link, title)) {
+            duplicatesSkipped++
+            continue
+          }
+          const content = item.content || item.contentSnippet || item.summary || ''
+          items.push({
+            title,
+            url: link,
+            description: (item.contentSnippet || item.summary || content || '').slice(0, 500) || null,
+            author: item.creator || item['dc:creator'] || item.author || null,
+            publishedAt: item.pubDate || item.isoDate || null,
+            image: item.enclosure?.url || item['media:content']?.['@']?.url || null,
+            siteName: feed.title || source.name || null,
+          })
+          markSeen(link, title)
+        }
+      } catch (e) {
+        rssFailed = true
+        rssErr = e instanceof Error ? e : new Error(String(e))
+        const fallback = source.fallbackUrl && source.fallbackHtmlListingConfig
+          ? { url: source.fallbackUrl, config: source.fallbackHtmlListingConfig }
+          : RSS_FALLBACK_MAP[source.url]
+        if (fallback) {
+          const scraped = await scrapeHtmlListing(fallback.url, fallback.config)
+          for (const item of scraped) {
+            if (items.length >= maxRun) break
+            if (isDuplicate(item.url, item.title)) {
+              duplicatesSkipped++
+            } else {
+              items.push({
+                title: item.title,
+                url: item.url,
+                description: null,
+                author: null,
+                publishedAt: null,
+                image: null,
+                siteName: source.name,
+              })
+              markSeen(item.url, item.title)
+            }
+          }
+        } else {
+          throw rssErr
+        }
+      }
+    }
+
+    const newArticles = []
+    for (const item of items) {
+      const wordCount = (item.description || '').split(/\s+/).filter(Boolean).length
+      const article = {
+        id: uuidv4(),
+        title: (item.title || 'Untitled').trim(),
+        url: item.url,
+        image: item.image || null,
+        description: item.description || null,
+        fullContent: null,
+        author: item.author || null,
+        siteName: item.siteName || source.name || null,
+        wordCount: wordCount || 0,
+        readTime: Math.max(1, Math.ceil((wordCount || 0) / 200)),
+        language: null,
+        publishedAt: item.publishedAt || null,
+        status: 'PENDING_REVIEW',
+        createdAt: new Date().toISOString(),
+        sourceId: source.id,
+        assignedTo: null,
+        assignedToName: null,
+        assignedAt: null,
+        lockedBy: null,
+        lockedAt: null,
+        lockExpiresAt: null,
+        source: { id: source.id, name: source.name },
+        category: source.category || null,
+      }
+      data.articles.push(article)
+      newArticles.push(article)
+    }
+
+    source.lastScrapedAt = new Date().toISOString()
+    source.failCount = 0
+    saveData(data)
+
+    const fullFetchLimit = 5
+    let fullFetched = 0
+    for (const article of newArticles) {
+      if (fullFetched >= fullFetchLimit) break
+      try {
+        const fullContent = await fetchFullArticle(article.url)
+        if (fullContent) {
+          const words = fullContent.split(/\s+/).filter(Boolean)
+          article.fullContent = fullContent
+          article.wordCount = words.length
+          article.readTime = Math.max(1, Math.ceil(words.length / 200))
+          fullFetched++
+        }
+      } catch {
+        // skip failed fetches, keep metadata
+      }
+    }
+    if (fullFetched > 0) saveData(data)
+
+    const logEntry = {
+      id: uuidv4(),
+      sourceId: source.id,
+      sourceName: source.name,
+      scraped: newArticles.length,
+      duplicatesSkipped,
+      fullFetched,
+      success: true,
+      at: new Date().toISOString(),
+    }
+    data.scrapeLogs = data.scrapeLogs || []
+    data.scrapeLogs.unshift(logEntry)
+    data.scrapeLogs = data.scrapeLogs.slice(0, 200)
+    saveData(data)
+
+    const dupMsg = duplicatesSkipped > 0 ? `, ${duplicatesSkipped} duplicates skipped` : ''
+    res.json({
+      data: {
+        scraped: newArticles.length,
+        duplicatesSkipped,
+        fullFetched,
+        message: `Scraped ${newArticles.length} items${dupMsg}${fullFetched > 0 ? `, fetched full content for ${fullFetched}` : ''}`,
+      },
+    })
+  } catch (err) {
+    source.failCount = (source.failCount || 0) + 1
+    if (source.failCount >= 5) {
+      source.isBlocked = true
+      source.blockedReason = err.message || 'Repeated scrape failures'
+    }
+    const logEntry = {
+      id: uuidv4(),
+      sourceId: source.id,
+      sourceName: source.name,
+      scraped: 0,
+      duplicatesSkipped: 0,
+      fullFetched: 0,
+      success: false,
+      error: err.message || 'Scrape failed',
+      at: new Date().toISOString(),
+    }
+    data.scrapeLogs = data.scrapeLogs || []
+    data.scrapeLogs.unshift(logEntry)
+    data.scrapeLogs = data.scrapeLogs.slice(0, 200)
+    saveData(data)
+    res.status(500).json({ error: err.message || 'Scrape failed' })
+  }
+})
+
+// ============ SCRAPE LOGS ============
+
+app.get('/api/logs', (req, res) => {
+  try {
+    const data = loadData()
+    let logs = [...(data.scrapeLogs || [])]
+    const { fromDate, toDate } = req.query
+    if (fromDate) {
+      const from = new Date(String(fromDate))
+      if (!isNaN(from.getTime())) {
+        logs = logs.filter(l => l && l.at && new Date(l.at) >= from)
+      }
+    }
+    if (toDate) {
+      const to = new Date(String(toDate))
+      if (!isNaN(to.getTime())) {
+        if (!String(toDate).includes('T')) to.setHours(23, 59, 59, 999)
+        logs = logs.filter(l => l && l.at && new Date(l.at) <= to)
+      }
+    }
+    logs = logs.slice(0, 100)
+    res.json({ data: logs })
+  } catch (err) {
+    console.error('[GET /api/logs]', err)
+    res.status(500).json({ error: err.message || 'Failed to load logs' })
+  }
+})
+
+app.delete('/api/logs/cleanup', (req, res) => {
+  try {
+    const hours = parseInt(req.query.olderThanHours || '72', 10)
+    const cutoff = new Date(Date.now() - hours * 60 * 60 * 1000)
+    const data = loadData()
+    const before = (data.scrapeLogs || []).length
+    data.scrapeLogs = (data.scrapeLogs || []).filter(l => l && l.at && new Date(l.at) >= cutoff)
+    const deleted = before - data.scrapeLogs.length
+    saveData(data)
+    res.json({ data: { deleted } })
+  } catch (err) {
+    console.error('[DELETE /api/logs/cleanup]', err)
+    res.status(500).json({ error: err.message || 'Cleanup failed' })
+  }
+})
+
+// ============ INBOX ============
+
+function countArticlesBySource(articles, sourceId) {
+  const filtered = articles.filter(a => a.sourceId === sourceId)
+  return {
+    pending: filtered.filter(a => a.status === 'PENDING_REVIEW').length,
+    approved: filtered.filter(a => a.status === 'APPROVED').length,
+    rejected: filtered.filter(a => a.status === 'REJECTED').length,
+    failed: filtered.filter(a => a.status === 'FETCH_FAILED' || a.status === 'EXTRACTION_FAILED').length,
+    total: filtered.length,
+  }
+}
+
+app.get('/api/inbox', (req, res) => {
+  try {
+    const data = loadData()
+    let articles = [...(data.articles || [])]
+    const { status, page = 1, limit = 30, search, category, fromDate, toDate, published, activeSourcesOnly } = req.query
+
+    if (activeSourcesOnly === '1' || activeSourcesOnly === 'true') {
+      const userId = req.userId
+      if (userId) {
+        const prefs = data.userSourcePrefs?.[userId] || {}
+        const activeSourceIds = new Set()
+        for (const s of data.sources || []) {
+          const p = prefs[s.id]
+          const isActive = p?.isActive !== undefined ? p.isActive : s.isActive
+          if (isActive) activeSourceIds.add(s.id)
+        }
+        if (activeSourceIds.size > 0) {
+          articles = articles.filter(a => a && activeSourceIds.has(a.sourceId))
+        }
+      }
+    }
+
+    if (status && !(published === '1' || published === 'true')) {
+      articles = articles.filter(a => a && a.status === status)
+    }
+    if (published === '1' || published === 'true') {
+      articles = articles.filter(a => a && a.wpPostId)
+    } else if (status === 'APPROVED') {
+      // Exclude published articles from Approved tab — they belong in Published
+      articles = articles.filter(a => a && !a.wpPostId)
+    }
+    if (category) articles = articles.filter(a => a && (a.category || '').toLowerCase() === String(category).toLowerCase())
+    if (search) {
+      const q = String(search).toLowerCase()
+      articles = articles.filter(a =>
+        a && (
+          (a.title || '').toLowerCase().includes(q) ||
+          (a.description || '').toLowerCase().includes(q) ||
+          (a.source?.name || '').toLowerCase().includes(q)
+        )
+      )
+    }
+    if (fromDate) {
+      const from = new Date(String(fromDate))
+      if (!isNaN(from.getTime())) {
+        articles = articles.filter(a => a && a.createdAt && new Date(a.createdAt) >= from)
+      }
+    }
+    if (toDate) {
+      const to = new Date(String(toDate))
+      if (!isNaN(to.getTime())) {
+        if (!String(toDate).includes('T')) to.setHours(23, 59, 59, 999)
+        articles = articles.filter(a => a && a.createdAt && new Date(a.createdAt) <= to)
+      }
+    }
+
+    const p = Math.max(1, parseInt(page) || 1)
+    const l = Math.min(100, Math.max(1, parseInt(limit) || 30))
+    const start = (p - 1) * l
+    const paginated = articles.slice(start, start + l)
+    const total = articles.length
+
+    res.json({ data: paginated, meta: { total, page: p, limit: l } })
+  } catch (err) {
+    console.error('[GET /api/inbox]', err)
+    res.status(500).json({ error: err.message || 'Failed to load inbox' })
+  }
+})
+
+app.get('/api/inbox/meta/stats', (req, res) => {
+  try {
+    const data = loadData()
+    const articles = data.articles || []
+    const sources = data.sources || []
+    res.json({
+      inbox: {
+        pending: articles.filter(a => a && a.status === 'PENDING_REVIEW').length,
+        approved: articles.filter(a => a && a.status === 'APPROVED').length,
+        rejected: articles.filter(a => a && a.status === 'REJECTED').length,
+        failed: articles.filter(a => a && (a.status === 'FETCH_FAILED' || a.status === 'EXTRACTION_FAILED')).length,
+        published: articles.filter(a => a && a.wpPostId).length,
+      },
+      sources: { active: sources.filter(s => s && s.isActive && !s.isBlocked).length },
+    })
+  } catch (err) {
+    console.error('[GET /api/inbox/meta/stats]', err)
+    res.status(500).json({ error: err.message || 'Failed to load stats' })
+  }
+})
+
+app.get('/api/inbox/:id', (req, res) => {
+  try {
+    const data = loadData()
+    const article = (data.articles || []).find(a => a && a.id === req.params.id)
+    if (!article) return res.status(404).json({ error: 'Article not found' })
+    res.json({ data: article })
+  } catch (err) {
+    console.error('[GET /api/inbox/:id]', err)
+    res.status(500).json({ error: err.message || 'Failed to load article' })
+  }
+})
+
+app.post('/api/inbox/:id/approve', (req, res) => {
+  try {
+    const data = loadData()
+    const articles = data.articles || []
+    const idx = articles.findIndex(a => a && a.id === req.params.id)
+    if (idx === -1) return res.status(404).json({ error: 'Article not found' })
+    articles[idx].status = 'APPROVED'
+    saveData(data)
+    res.json({ data: articles[idx] })
+  } catch (err) {
+    console.error('[POST /api/inbox/:id/approve]', err)
+    res.status(500).json({ error: err.message || 'Failed to approve' })
+  }
+})
+
+app.delete('/api/inbox/:id/wp-publish', (req, res) => {
+  try {
+    const data = loadData()
+    const article = (data.articles || []).find(a => a && a.id === req.params.id)
+    if (!article) return res.status(404).json({ error: 'Article not found' })
+    delete article.wpPostId
+    saveData(data)
+    res.json({ data: { ...article, wpPostId: null } })
+  } catch (err) {
+    console.error('[DELETE /api/inbox/:id/wp-publish]', err)
+    res.status(500).json({ error: err.message || 'Failed to unlink' })
+  }
+})
+
+app.post('/api/inbox/:id/reject', (req, res) => {
+  try {
+    const data = loadData()
+    const articles = data.articles || []
+    const idx = articles.findIndex(a => a && a.id === req.params.id)
+    if (idx === -1) return res.status(404).json({ error: 'Article not found' })
+    articles[idx].status = 'REJECTED'
+    saveData(data)
+    res.json({ data: articles[idx] })
+  } catch (err) {
+    console.error('[POST /api/inbox/:id/reject]', err)
+    res.status(500).json({ error: err.message || 'Failed to reject' })
+  }
+})
+
+const LOCK_DURATION_MS = 30 * 60 * 1000
+
+function isUserAdmin(data, userId) {
+  const users = data.users || []
+  return users.length > 0 && users[0].id === userId
+}
+
+app.post('/api/inbox/:id/lock', (req, res) => {
+  try {
+    const data = loadData()
+    const userId = req.userId
+    if (!userId) return res.status(401).json({ error: 'Authentication required' })
+    const user = (data.users || []).find(u => u.id === userId)
+    if (!user) return res.status(404).json({ error: 'User not found' })
+    const articles = data.articles || []
+    const idx = articles.findIndex(a => a && a.id === req.params.id)
+    if (idx === -1) return res.status(404).json({ error: 'Article not found' })
+    const article = articles[idx]
+    const now = new Date().toISOString()
+    const takeOver = req.query.takeOver === 'true' || req.query.takeOver === '1'
+    const lockedBy = article.lockedBy || null
+    const lockExpiresAt = article.lockExpiresAt ? new Date(article.lockExpiresAt) : null
+    const isExpired = !lockExpiresAt || lockExpiresAt < new Date()
+    const canAcquire = !lockedBy || isExpired || (takeOver && isUserAdmin(data, userId))
+    if (!canAcquire && lockedBy !== userId) {
+      const lockedUser = (data.users || []).find(u => u.id === lockedBy)
+      return res.status(409).json({
+        locked: false,
+        lockedBy,
+        lockedByName: lockedUser?.name || 'Unknown',
+        expiresAt: article.lockExpiresAt || null,
+      })
+    }
+    const expiresAt = new Date(Date.now() + LOCK_DURATION_MS).toISOString()
+    const userName = user.name || user.email || 'Unknown'
+    article.lockedBy = userId
+    article.lockedByName = userName
+    article.lockedAt = now
+    article.lockExpiresAt = expiresAt
+    article.assignedTo = userId
+    article.assignedToName = userName
+    article.assignedAt = now
+    saveData(data)
+    res.json({
+      locked: true,
+      lockedBy: userId,
+      lockedByName: user.name || user.email || 'Unknown',
+      lockExpiresAt: expiresAt,
+    })
+  } catch (err) {
+    console.error('[POST /api/inbox/:id/lock]', err)
+    res.status(500).json({ error: err.message || 'Failed to acquire lock' })
+  }
+})
+
+app.post('/api/inbox/:id/unlock', (req, res) => {
+  try {
+    const data = loadData()
+    const userId = req.userId
+    if (!userId) return res.status(401).json({ error: 'Authentication required' })
+    const articles = data.articles || []
+    const idx = articles.findIndex(a => a && a.id === req.params.id)
+    if (idx === -1) return res.status(404).json({ error: 'Article not found' })
+    const article = articles[idx]
+    const isLockOwner = article.lockedBy === userId
+    const isAdmin = isUserAdmin(data, userId)
+    if (!isLockOwner && !isAdmin) {
+      return res.status(403).json({ error: 'Only the lock owner or admin can release the lock' })
+    }
+    article.lockedBy = null
+    article.lockedByName = null
+    article.lockedAt = null
+    article.lockExpiresAt = null
+    saveData(data)
+    res.json({ unlocked: true })
+  } catch (err) {
+    console.error('[POST /api/inbox/:id/unlock]', err)
+    res.status(500).json({ error: err.message || 'Failed to release lock' })
+  }
+})
+
+app.post('/api/inbox/:id/heartbeat', (req, res) => {
+  try {
+    const data = loadData()
+    const userId = req.userId
+    if (!userId) return res.status(401).json({ error: 'Authentication required' })
+    const articles = data.articles || []
+    const idx = articles.findIndex(a => a && a.id === req.params.id)
+    if (idx === -1) return res.status(404).json({ error: 'Article not found' })
+    const article = articles[idx]
+    if (article.lockedBy !== userId) {
+      return res.status(403).json({ error: 'Only the lock owner can extend the lock' })
+    }
+    const expiresAt = new Date(Date.now() + LOCK_DURATION_MS).toISOString()
+    article.lockExpiresAt = expiresAt
+    saveData(data)
+    res.json({ extended: true, lockExpiresAt: expiresAt })
+  } catch (err) {
+    console.error('[POST /api/inbox/:id/heartbeat]', err)
+    res.status(500).json({ error: err.message || 'Failed to extend lock' })
+  }
+})
+
+app.post('/api/inbox/:id/fetch', async (req, res) => {
+  try {
+    const data = loadData()
+    const articles = data.articles || []
+    const idx = articles.findIndex(a => a && a.id === req.params.id)
+    if (idx === -1) return res.status(404).json({ error: 'Article not found' })
+    const article = articles[idx]
+    if (article.fullContent) return res.json({ data: article })
+    const articleUrl = article.url
+    if (!articleUrl || typeof articleUrl !== 'string' || !articleUrl.startsWith('http')) {
+      return res.status(400).json({ error: 'Article has no valid URL to fetch' })
+    }
+    try {
+      const fullContent = await fetchFullArticle(articleUrl)
+      if (fullContent) {
+        const words = fullContent.split(/\s+/).filter(Boolean)
+        article.fullContent = fullContent
+        article.wordCount = words.length
+        article.readTime = Math.max(1, Math.ceil(words.length / 200))
+      }
+      saveData(data)
+      res.json({ data: article })
+    } catch (err) {
+      console.error('[POST /api/inbox/:id/fetch]', err)
+      res.status(500).json({ error: err.message || 'Failed to fetch article' })
+    }
+  } catch (err) {
+    console.error('[POST /api/inbox/:id/fetch]', err)
+    res.status(500).json({ error: err.message || 'Failed to fetch article' })
+  }
+})
+
+app.post('/api/inbox/:id/rewrite', async (req, res) => {
+  try {
+    const data = loadData()
+    const articles = data.articles || []
+    const idx = articles.findIndex(a => a && a.id === req.params.id)
+    if (idx === -1) return res.status(404).json({ error: 'Article not found' })
+    const article = articles[idx]
+    if (article.status !== 'APPROVED') {
+      return res.status(400).json({ error: 'Only approved articles can be rewritten' })
+    }
+    const content = article.fullContent || article.description || article.title
+    if (!content) return res.status(400).json({ error: 'No content to rewrite. Fetch full article first.' })
+    const apiKey = getConfig().openaiApiKey
+    if (!apiKey) {
+      return res.status(503).json({
+        error: 'AI rewrite not configured. Add your OpenAI API key in Settings.',
+        data: { rewritten: null, needsConfig: true },
+      })
+    }
+    const model = getConfig().aiModel
+    const response = await fetch('https://api.openai.com/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model: model || 'gpt-4o-mini',
+        messages: [
+          {
+            role: 'system',
+            content: 'Rewrite this article in a fresh, engaging style. Keep the same facts and structure but make it unique. Output only the rewritten article, no preamble.',
+          },
+          { role: 'user', content },
+        ],
+        max_tokens: 4000,
+      }),
+    })
+    const json = await response.json()
+    if (json.error) throw new Error(json.error.message)
+    const rewritten = json.choices?.[0]?.message?.content
+    if (!rewritten) throw new Error('No response from AI')
+    article.rewrittenContent = rewritten
+    saveData(data)
+    res.json({ data: article })
+  } catch (err) {
+    console.error('[POST /api/inbox/:id/rewrite]', err)
+    res.status(500).json({ error: err.message || 'AI rewrite failed' })
+  }
+})
+
+app.delete('/api/inbox/:id', (req, res) => {
+  try {
+    const data = loadData()
+    const articles = data.articles || []
+    const idx = articles.findIndex(a => a && a.id === req.params.id)
+    if (idx === -1) return res.status(404).json({ error: 'Article not found' })
+    articles.splice(idx, 1)
+    saveData(data)
+    res.json({ success: true })
+  } catch (err) {
+    console.error('[DELETE /api/inbox/:id]', err)
+    res.status(500).json({ error: err.message || 'Failed to delete article' })
+  }
+})
+
+// ============ REWRITE PIPELINE ============
+
+const PASS_ORDER = ['full', 'shortnews', 'char120', 'char65', 'keywords']
+
+function createEmptyPass(id, label, description, wpField, charLimit) {
+  return {
+    id,
+    label,
+    description,
+    wpField,
+    charLimit,
+    status: 'IDLE',
+    output: '',
+    originalOutput: '',
+  }
+}
+
+function initRewritePasses() {
+  return [
+    createEmptyPass('full', 'Full Article', 'Complete rewrite → WP post_content', 'post_content'),
+    createEmptyPass('shortnews', 'Short News', 'Brief summary → WP post_excerpt', 'post_excerpt'),
+    createEmptyPass('char120', '120 Char', 'Meta description / OG tag', 'meta_description', 120),
+    createEmptyPass('char65', '65 Char', 'SEO title / Twitter headline', 'seo_title', 65),
+    createEmptyPass('keywords', 'Keywords', 'WP tags / categories', 'post_tags'),
+  ]
+}
+
+async function callOpenAI(apiKey, prompt, maxTokens = 500, model) {
+  const m = model || getConfig().aiModel || 'gpt-4o-mini'
+  const res = await fetch('https://api.openai.com/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({
+      model: m,
+      messages: [{ role: 'user', content: prompt }],
+      max_tokens: maxTokens,
+    }),
+  })
+  const json = await res.json()
+  if (json.error) throw new Error(json.error.message)
+  const text = json.choices?.[0]?.message?.content?.trim() || ''
+  return text
+}
+
+const NEWSPIN_FOOTER = `<h4><em>Long or Short, get news the way you like. No ads. No redirections. Download Newspin and Stay Alert, The CSR Journal Mobile app, for fast, crisp, clean updates!</em></h4>
+<h4><em>App Store – <a href="https://apps.apple.com/in/app/newspin/id6746449540">https://apps.apple.com/in/app/newspin/id6746449540</a></em></h4>
+<h4><em>Google Play Store – <a href="https://play.google.com/store/apps/details?id=com.inventifweb.newspin&pcampaignid=web_share">https://play.google.com/store/apps/details?id=com.inventifweb.newspin&pcampaignid=web_share</a></em></h4>`
+
+const LANG_NAMES = { english: 'English', hindi: 'Hindi', gujarati: 'Gujarati', marathi: 'Marathi', tamil: 'Tamil', telugu: 'Telugu', bengali: 'Bengali', kannada: 'Kannada', malayalam: 'Malayalam', punjabi: 'Punjabi', urdu: 'Urdu', odia: 'Odia', assamese: 'Assamese' }
+
+function buildFormatInstruction(headingTag, subheadingTag, paragraphTag) {
+  const h = (headingTag || 'h1').toLowerCase()
+  const sh = (subheadingTag || 'h2').toLowerCase()
+  const p = (paragraphTag || 'h4').toLowerCase()
+  return `OUTPUT FORMAT (strict HTML, no markdown):
+- Use <${h}> for the MAIN headline only (once at the start).
+- Use <${sh}> for subheadings/section titles (multiple allowed).
+- Use <${p}> for ALL body paragraphs. Each paragraph must be wrapped in <${p}>...</${p}>.
+- Put a blank line (double newline) between each block element for spacing.
+- No other tags. No markdown.
+- Example:
+<${h}>Main Headline</${h}>
+
+<${sh}>Section Subheading</${sh}>
+
+<${p}>Paragraph.</${p}>
+
+<${p}>Another.</${p}>`
+}
+
+const DEFAULT_PROMPTS = {
+  full: (lang, title, content, headingTag, subheadingTag, paragraphTag) => {
+    const formatInstr = buildFormatInstruction(headingTag, subheadingTag, paragraphTag)
+    const langName = LANG_NAMES[lang] || lang
+    const isHindi = lang === 'hindi'
+    const isEnglish = lang === 'english'
+    const baseHindi = `आप एक पेशेवर भारतीय समाचार संपादक हैं। इस लेख को पूरी तरह से मूल, तथ्यात्मक, तटस्थ हिंदी समाचार लेख (580 शब्द) में फिर से लिखें।\n\n${formatInstr}\n\nकोई राय, स्रोत या "रिपोर्ट" नहीं। यदि इनपुट अंग्रेजी में है तो हिंदी में अनुवाद करें। Output ONLY the raw HTML article.\n\nशीर्षक: ${title}\n\nसामग्री: ${content}`
+    const baseEnglish = `You are a professional Indian news editor. Rewrite this into a completely original, factual, neutral ${langName} news article (580 words).\n\n${formatInstr}\n\nNo opinions, sources, or "report". If input is in another language, translate to ${langName}. Output ONLY the raw HTML article.\n\nTitle: ${title}\n\nContent: ${content}`
+    if (isHindi) return baseHindi
+    if (isEnglish) return baseEnglish
+    return baseEnglish
+  },
+  shortnews: (lang, fullText) => {
+    const langName = LANG_NAMES[lang] || lang
+    if (lang === 'hindi') return `इस लेख का एक स्पष्ट, तटस्थ परिचयात्मक पैराग्राफ (अधिकतम 59 शब्द) लिखें। पेशेवर हिंदी। मुख्य तथ्यों को बनाए रखें। शीर्षक दोहराएं नहीं। केवल पैराग्राफ लौटाएं।\n\n${fullText}`
+    return `Write one clear, neutral introductory paragraph (max 59 words) summarising this article. Output in ${langName}. Preserve key facts. Do not repeat headline. Return only the paragraph.\n\n${fullText}`
+  },
+  char120: (lang, fullText) => {
+    const langName = LANG_NAMES[lang] || lang
+    if (lang === 'hindi') return `एक संक्षिप्त मोबाइल-फ्रेंडली समाचार विवरण (अधिकतम 120 वर्ण) बनाएं। तटस्थ, तथ्यात्मक। केवल वाक्य लौटाएं।\n\n${fullText}`
+    return `Create one concise mobile-friendly news description (max 120 chars). Output in ${langName}. Neutral, factual. Return only the sentence.\n\n${fullText}`
+  },
+  char65: (lang, fullText) => {
+    const langName = LANG_NAMES[lang] || lang
+    if (lang === 'hindi') return `एक स्पष्ट, तथ्यात्मक समाचार शीर्षक (अधिकतम 65 वर्ण) लिखें। तटस्थ, SEO-फ्रेंडली। केवल शीर्षक लौटाएं।\n\n${fullText}`
+    return `Write one clear, factual news headline (max 65 chars). Output in ${langName}. Neutral, SEO-friendly. Return only the headline.\n\n${fullText}`
+  },
+  keywords: (lang, fullText) => {
+    if (lang === 'hindi') return `इस लेख से सबसे महत्वपूर्ण 2-4 शब्द SEO फोकस कीवर्ड निकालें। केवल कीवर्ड लौटाएं।\n\n${fullText}`
+    return `Extract the most important 2-4 word SEO focus keyphrase from this article. Return ONLY the keyphrase, nothing else.\n\n${fullText}`
+  },
+}
+
+function buildPrompt(passId, lang, customPrompt, article, content, fullArticleText, opts = {}) {
+  const langKey = lang || 'english'
+  const fullText = fullArticleText || content
+  const title = article.title || ''
+  const headingTag = opts.headingFormat || 'h1'
+  const subheadingTag = opts.subheadingFormat || 'h2'
+  const paragraphTag = opts.paragraphTag || 'h4'
+
+  if (customPrompt && passId === 'full') {
+    const prompt = customPrompt
+      .replace(/\{\{LANGUAGE\}\}/gi, LANG_NAMES[langKey] || langKey)
+      .replace(/\{\{TITLE\}\}/gi, title)
+      .replace(/\{\{CONTENT\}\}/gi, content)
+    return prompt
+  }
+
+  const builder = DEFAULT_PROMPTS[passId]
+  if (!builder) return ''
+  if (passId === 'full') return builder(langKey, title, content, headingTag, subheadingTag, paragraphTag)
+  return builder(langKey, fullText)
+}
+
+async function runPass(apiKey, article, pass, fullArticleText, opts = {}) {
+  const content = article.fullContent || article.description || article.title || ''
+  if (!content) return ''
+
+  const lang = opts.outputLanguage || 'english'
+  const customPrompt = opts.customPrompt || null
+
+  const prompt = buildPrompt(pass.id, lang, customPrompt, article, content, fullArticleText, opts)
+  if (!prompt) return ''
+
+  const charLimits = { char120: 50, char65: 20 }
+  const maxTokens = charLimits[pass.id] || (pass.id === 'full' ? 2000 : 100)
+  let out = await callOpenAI(apiKey, prompt, maxTokens)
+
+  if (pass.charLimit && out.length > pass.charLimit) {
+    out = out.slice(0, pass.charLimit)
+  }
+  return out
+}
+
+app.get('/api/rewrite/:articleId', (req, res) => {
+  try {
+    const articleId = (req.params.articleId || '').trim()
+    const data = loadData()
+    const articles = data.articles || []
+    const article = articles.find(a => a && a.id === articleId)
+    if (!article) {
+      console.warn('[GET /api/rewrite/:articleId] Article not found:', articleId, '| Total articles:', articles.length, '| Sample IDs:', articles.slice(0, 3).map(a => a?.id))
+      return res.status(404).json({ error: 'Article not found' })
+    }
+    const rewrite = article.rewrite || { articleId: article.id, passes: initRewritePasses() }
+    res.json({ data: { ...rewrite, articleId: article.id } })
+  } catch (err) {
+    console.error('[GET /api/rewrite/:articleId]', err)
+    res.status(500).json({ error: err.message || 'Failed to fetch rewrite' })
+  }
+})
+
+app.patch('/api/rewrite/:articleId', (req, res) => {
+  try {
+    const articleId = (req.params.articleId || '').trim()
+    const { customFooter } = req.body || {}
+    const data = loadData()
+    const articles = data.articles || []
+    const idx = articles.findIndex(a => a && a.id === articleId)
+    if (idx === -1) return res.status(404).json({ error: 'Article not found' })
+    const article = articles[idx]
+    const rewrite = article.rewrite || { articleId: article.id, passes: initRewritePasses() }
+    if (customFooter !== undefined) rewrite.customFooter = (customFooter === '' || customFooter === null) ? null : String(customFooter)
+    article.rewrite = rewrite
+    saveData(data)
+    res.json({ data: { ...rewrite, articleId: article.id } })
+  } catch (err) {
+    console.error('[PATCH /api/rewrite/:articleId]', err)
+    res.status(500).json({ error: err.message || 'Failed to update rewrite' })
+  }
+})
+
+app.post('/api/rewrite/:articleId/start', async (req, res) => {
+  try {
+    const apiKey = getConfig().openaiApiKey
+    if (!apiKey) {
+      return res.status(503).json({ error: 'Set OpenAI API key in Settings to enable AI rewrite' })
+    }
+    const { outputLanguage, customPrompt, headingFormat, subheadingFormat, paragraphTag } = req.body || {}
+    const data = loadData()
+    const articles = data.articles || []
+    const sources = data.sources || []
+    const idx = articles.findIndex(a => a && a.id === req.params.articleId)
+    if (idx === -1) return res.status(404).json({ error: 'Article not found' })
+    const article = articles[idx]
+    if (article.status !== 'APPROVED') {
+      return res.status(400).json({ error: 'Only approved articles can be rewritten' })
+    }
+    const content = article.fullContent || article.description || article.title
+    if (!content) return res.status(400).json({ error: 'No content to rewrite. Fetch full article first.' })
+
+    const source = sources.find(s => s && s.id === article.sourceId)
+    const userPref = req.userId && source ? getUserSourcePref(data, req.userId, source.id) : null
+    const lang = outputLanguage || source?.defaultOutputLanguage || 'english'
+    const promptOverride = customPrompt ?? userPref?.customPrompt ?? source?.customPrompt ?? getConfig().globalPrompt ?? null
+
+    const rewrite = article.rewrite || { articleId: article.id, passes: initRewritePasses(), startedAt: null, completedAt: null }
+    rewrite.outputLanguage = lang
+    rewrite.customPrompt = promptOverride
+    article.rewrite = rewrite
+    article.rewriteStatus = 'RUNNING'
+    rewrite.startedAt = new Date().toISOString()
+    rewrite.completedAt = null
+    saveData(data)
+
+    const opts = {
+      outputLanguage: lang,
+      customPrompt: promptOverride,
+      headingFormat: headingFormat || 'h1',
+      subheadingFormat: subheadingFormat || 'h2',
+      paragraphTag: paragraphTag || 'h4',
+    }
+    res.json({ data: { ...rewrite, articleId: article.id } })
+
+    let fullArticleText = ''
+    for (const passId of PASS_ORDER) {
+      const pass = rewrite.passes.find(p => p.id === passId)
+      if (!pass) continue
+      pass.status = 'RUNNING'
+      pass.output = ''
+      saveData(data)
+      try {
+        const output = await runPass(apiKey, article, pass, fullArticleText, opts)
+        pass.output = output
+        pass.originalOutput = output
+        pass.status = 'DONE'
+        if (passId === 'full') fullArticleText = output
+      } catch (err) {
+        pass.status = 'FAILED'
+        pass.output = err.message || 'Failed'
+      }
+      saveData(data)
+    }
+    article.rewriteStatus = rewrite.passes.every(p => p.status === 'DONE') ? 'DONE' : 'FAILED'
+    rewrite.completedAt = new Date().toISOString()
+    saveData(data)
+
+    if (article.rewriteStatus === 'DONE' && getConfig().autoPublishOnRewriteDone) {
+      try {
+        const status = getConfig().autoPublishStatus || 'publish'
+        await publishArticleToWordPress(article.id, { status })
+        console.log('[auto-publish]', article.title?.slice(0, 50), '→ WordPress (' + status + ')')
+      } catch (err) {
+        console.error('[auto-publish] Failed:', err.message)
+      }
+    }
+  } catch (err) {
+    console.error('[POST /api/rewrite/:articleId/start]', err)
+    res.status(500).json({ error: err.message || 'Failed to start rewrite' })
+  }
+})
+
+app.post('/api/rewrite/:articleId/rerun', async (req, res) => {
+  try {
+    const { passIds, outputLanguage, customPrompt, headingFormat, subheadingFormat, paragraphTag } = req.body || {}
+    const ids = Array.isArray(passIds) ? passIds : []
+    if (ids.length === 0) return res.status(400).json({ error: 'passIds array required' })
+
+    const apiKey = getConfig().openaiApiKey
+    if (!apiKey) return res.status(503).json({ error: 'Set OpenAI API key in Settings' })
+
+    const data = loadData()
+    const sources = data.sources || []
+    const article = (data.articles || []).find(a => a && a.id === req.params.articleId)
+    if (!article) return res.status(404).json({ error: 'Article not found' })
+    const source = sources.find(s => s && s.id === article.sourceId)
+    const userPref = req.userId && source ? getUserSourcePref(data, req.userId, source.id) : null
+    const rewrite = article.rewrite || { articleId: article.id, passes: initRewritePasses() }
+    if (outputLanguage !== undefined) rewrite.outputLanguage = outputLanguage
+    if (customPrompt !== undefined) rewrite.customPrompt = customPrompt ? String(customPrompt).trim() || null : null
+    article.rewrite = rewrite
+    article.rewriteStatus = 'RUNNING'
+    saveData(data)
+
+    const fullPass = rewrite.passes.find(p => p.id === 'full')
+    const fullArticleText = fullPass?.status === 'DONE' ? fullPass.output : ''
+    const opts = {
+      outputLanguage: rewrite.outputLanguage || source?.defaultOutputLanguage || 'english',
+      customPrompt: rewrite.customPrompt ?? userPref?.customPrompt ?? source?.customPrompt ?? getConfig().globalPrompt ?? null,
+      headingFormat: headingFormat ?? 'h1',
+      subheadingFormat: subheadingFormat ?? 'h2',
+      paragraphTag: paragraphTag ?? 'h4',
+    }
+
+    for (const passId of ids) {
+      const pass = rewrite.passes.find(p => p.id === passId)
+      if (!pass) continue
+      pass.status = 'RUNNING'
+      saveData(data)
+      try {
+        const output = await runPass(apiKey, article, pass, fullArticleText, opts)
+        pass.output = output
+        pass.originalOutput = output
+        pass.status = 'DONE'
+      } catch (err) {
+        pass.status = 'FAILED'
+        pass.output = err.message || 'Failed'
+      }
+      saveData(data)
+    }
+    article.rewriteStatus = rewrite.passes.every(p => p.status === 'DONE') ? 'DONE' : 'FAILED'
+    rewrite.completedAt = new Date().toISOString()
+    saveData(data)
+
+    if (article.rewriteStatus === 'DONE' && getConfig().autoPublishOnRewriteDone) {
+      try {
+        const status = getConfig().autoPublishStatus || 'publish'
+        await publishArticleToWordPress(article.id, { status })
+        console.log('[auto-publish]', article.title?.slice(0, 50), '→ WordPress (' + status + ')')
+      } catch (err) {
+        console.error('[auto-publish] Failed:', err.message)
+      }
+    }
+
+    res.json({ data: { ...rewrite, articleId: article.id } })
+  } catch (err) {
+    console.error('[POST /api/rewrite/:articleId/rerun]', err)
+    res.status(500).json({ error: err.message || 'Rerun failed' })
+  }
+})
+
+app.put('/api/rewrite/:articleId/pass/:passId', (req, res) => {
+  try {
+    const data = loadData()
+    const article = (data.articles || []).find(a => a && a.id === req.params.articleId)
+    if (!article) return res.status(404).json({ error: 'Article not found' })
+    const rewrite = article.rewrite || { articleId: article.id, passes: initRewritePasses() }
+    const pass = rewrite.passes.find(p => p.id === req.params.passId)
+    if (!pass) return res.status(404).json({ error: 'Pass not found' })
+    const { output } = req.body || {}
+    if (typeof output === 'string') {
+      pass.output = output
+      saveData(data)
+    }
+    res.json({ data: { ...rewrite, articleId: article.id } })
+  } catch (err) {
+    console.error('[PUT /api/rewrite/:articleId/pass/:passId]', err)
+    res.status(500).json({ error: err.message || 'Failed to update pass' })
+  }
+})
+
+async function publishArticleToWordPress(articleId, opts = {}) {
+  const { status = 'draft', categoryId, authorId, tagIds, featuredMediaId, wordpressSiteId } = opts
+  const data = loadData()
+  const article = (data.articles || []).find(a => a && a.id === articleId)
+  if (!article) throw new Error('Article not found')
+  const rewrite = article.rewrite
+  if (!rewrite || !rewrite.passes.every(p => p.status === 'DONE')) {
+    throw new Error('All rewrite passes must be complete before publishing')
+  }
+  const fullPass = rewrite.passes.find(p => p.id === 'full')
+  const fullContent = fullPass?.output || ''
+  if (!fullContent) throw new Error('No content to publish')
+
+  const cfg = getConfig()
+  const wpCfg = getWpSiteConfig(wordpressSiteId)
+  const wpUrl = wpCfg.wordpressUrl
+  const wpUser = wpCfg.wordpressUser
+  const wpPass = wpCfg.wordpressPassword
+  if (!wpUser || !wpPass) {
+    throw new Error('WordPress credentials not configured. Add a site in WordPress settings.')
+  }
+
+  let wpStatus = status === 'publish' ? 'publish' : status === 'schedule' ? 'future' : 'draft'
+  const footer = (rewrite.customFooter !== undefined && rewrite.customFooter !== null)
+    ? rewrite.customFooter
+    : NEWSPIN_FOOTER
+  const contentWithFooter = fullContent.trim() + (footer ? '\n\n' + footer : '')
+  const mobileTitle = rewrite.passes.find(p => p.id === 'char65')?.output || article.title
+  const metaDesc = rewrite.passes.find(p => p.id === 'char120')?.output || ''
+  const focusKw = rewrite.passes.find(p => p.id === 'keywords')?.output || ''
+  const shortNews = rewrite.passes.find(p => p.id === 'shortnews')?.output || ''
+  const categories = categoryId ? [parseInt(categoryId, 10)] : []
+  const tags = Array.isArray(tagIds) ? tagIds.map(t => parseInt(t, 10)).filter(n => !isNaN(n)) : []
+  const meta = {
+    metal_post_title_mobile: mobileTitle,
+    metal_post_short_description_mobile: metaDesc,
+    metal_post_app_description: shortNews,
+    metal_yoast_wpseo_focuskw: focusKw,
+    metal_yoast_wpseo_metadesc: metaDesc,
+    tags_Input: focusKw,
+  }
+  for (const f of cfg.wpCustomFields || []) {
+    if (f.key) meta[f.key] = f.value
+  }
+  const body = {
+    title: mobileTitle,
+    content: contentWithFooter,
+    excerpt: shortNews,
+    status: wpStatus,
+    categories,
+    tags,
+    author: authorId ? parseInt(authorId, 10) : undefined,
+    ...(featuredMediaId ? { featured_media: parseInt(String(featuredMediaId), 10) } : {}),
+    meta,
+  }
+  if (wpStatus === 'future') {
+    const d = new Date()
+    d.setHours(d.getHours() + 1)
+    body.date = d.toISOString()
+  }
+
+  const headers = wpAuthHeaders(wpUser, wpPass)
+  const siteId = wordpressSiteId || (cfg.wordpressSites?.[0]?.id) || 'default'
+  const wpPostId = (article.wpPublishes && article.wpPublishes[siteId]) || article.wpPostId
+  let postJson
+  if (wpPostId) {
+    const putRes = await fetch(`${wpUrl}/wp-json/wp/v2/posts/${wpPostId}`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify(body),
+    })
+    postJson = await putRes.json()
+  } else {
+    const postRes = await fetch(`${wpUrl}/wp-json/wp/v2/posts`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+    })
+    postJson = await postRes.json()
+  }
+  if (postJson.code) throw new Error(postJson.message || 'WordPress publish failed')
+  if (postJson.id) {
+    const siteId = wordpressSiteId || (cfg.wordpressSites?.[0]?.id) || 'default'
+    article.wpPublishes = article.wpPublishes || {}
+    article.wpPublishes[siteId] = postJson.id
+    article.wpPostId = postJson.id
+    article.status = 'EXPORTED'
+    saveData(data)
+  }
+  return postJson
+}
+
+async function wpFetch(path, cfg) {
+  const wpUrl = (cfg.wordpressUrl || '').trim().replace(/\/$/, '')
+  const headers = wpAuthHeaders(cfg.wordpressUser, cfg.wordpressPassword)
+  const [pathPart, qs = ''] = path.split('?')
+  const urls = [
+    `${wpUrl}/wp-json${path}`,
+    `${wpUrl}/?rest_route=${pathPart}${qs ? '&' + qs : ''}`,
+  ]
+  let lastErr = null
+  for (const url of urls) {
+    try {
+      const res = await fetch(url, { headers })
+      const ct = res.headers.get('content-type') || ''
+      const isJson = ct.includes('application/json')
+      const body = isJson ? await res.json() : await res.text()
+      if (res.ok) {
+        if (Array.isArray(body)) return body
+        if (body && body.code) throw new Error(body.message || body.code)
+        return body
+      }
+      if (typeof body === 'object' && body?.message) lastErr = new Error(body.message)
+      else lastErr = new Error(`WordPress returned ${res.status}`)
+    } catch (e) {
+      lastErr = e instanceof Error ? e : new Error(String(e))
+    }
+  }
+  throw lastErr || new Error('Could not reach WordPress REST API')
+}
+
+app.get('/api/settings/wordpress/categories', async (req, res) => {
+  try {
+    const cfg = getWpSiteConfig(req.query.siteId)
+    if (!cfg.wordpressUser || !cfg.wordpressPassword) {
+      return res.status(400).json({ error: 'WordPress not configured' })
+    }
+    const data = await wpFetch('/wp/v2/categories?per_page=100&orderby=name&order=asc', cfg)
+    if (!Array.isArray(data)) {
+      return res.status(400).json({ error: 'Could not fetch categories. Check REST API is enabled.' })
+    }
+    res.json({ data: data.map(c => ({ id: c.id, name: c.name, parent: c.parent })) })
+  } catch (err) {
+    console.error('[GET /api/settings/wordpress/categories]', err)
+    res.status(500).json({ error: err.message || 'Failed to fetch categories' })
+  }
+})
+
+app.get('/api/settings/wordpress/tags', async (req, res) => {
+  try {
+    const cfg = getWpSiteConfig(req.query.siteId)
+    if (!cfg.wordpressUser || !cfg.wordpressPassword) {
+      return res.status(400).json({ error: 'WordPress not configured' })
+    }
+    const data = await wpFetch('/wp/v2/tags?per_page=100', cfg)
+    if (!Array.isArray(data)) {
+      return res.status(400).json({ error: 'Could not fetch tags' })
+    }
+    res.json({ data: data.map(t => ({ id: t.id, name: t.name })) })
+  } catch (err) {
+    console.error('[GET /api/settings/wordpress/tags]', err)
+    res.status(500).json({ error: err.message || 'Failed to fetch tags' })
+  }
+})
+
+app.get('/api/settings/wordpress/users', async (req, res) => {
+  try {
+    const cfg = getWpSiteConfig(req.query.siteId)
+    if (!cfg.wordpressUser || !cfg.wordpressPassword) {
+      return res.status(400).json({ error: 'WordPress not configured' })
+    }
+    // Try /users first (full list for admins). Fall back to /me if non-admin.
+    let data = null
+    try {
+      const list = await wpFetch('/wp/v2/users?per_page=100', cfg)
+      if (Array.isArray(list)) data = list
+    } catch {}
+    if (!data) {
+      try {
+        const me = await wpFetch('/wp/v2/users/me', cfg)
+        if (me && me.id) data = [me]
+      } catch {}
+    }
+    if (!data || data.length === 0) {
+      return res.status(400).json({ error: 'Could not fetch users. Use an Application Password (not your login password): WordPress → Users → Profile → Application Passwords → create one.' })
+    }
+    res.json({ data: data.map(u => ({ id: u.id, name: u.name, slug: u.slug })) })
+  } catch (err) {
+    console.error('[GET /api/settings/wordpress/users]', err)
+    res.status(500).json({ error: err.message || 'Failed to fetch users' })
+  }
+})
+
+/** Upload image to WordPress Media Library. Accepts raw binary body; filename + siteId as query params. */
+app.post('/api/settings/wordpress/media', express.raw({ type: '*/*', limit: '12mb' }), async (req, res) => {
+  try {
+    const cfg = getWpSiteConfig(req.query.siteId)
+    if (!cfg.wordpressUser || !cfg.wordpressPassword) {
+      return res.status(400).json({ error: 'WordPress credentials not configured' })
+    }
+    const wpUrl = (cfg.wordpressUrl || '').trim().replace(/\/$/, '')
+    if (!wpUrl) return res.status(400).json({ error: 'WordPress URL not configured' })
+
+    const filename = String(req.query.filename || 'image.webp').replace(/[^a-zA-Z0-9._-]/g, '_')
+    const contentType = req.headers['content-type'] || 'image/webp'
+    const headers = {
+      ...wpAuthHeaders(cfg.wordpressUser, cfg.wordpressPassword),
+      'Content-Type': contentType,
+      'Content-Disposition': `attachment; filename="${filename}"`,
+    }
+
+    const wpRes = await fetch(`${wpUrl}/wp-json/wp/v2/media`, {
+      method: 'POST',
+      headers,
+      body: req.body,
+    })
+    const json = await wpRes.json()
+    if (!wpRes.ok || json.code) {
+      throw new Error(json.message || `WordPress media upload failed (${wpRes.status})`)
+    }
+    res.json({ data: { id: json.id, url: json.source_url || json.guid?.rendered || '', filename } })
+  } catch (err) {
+    console.error('[POST /api/settings/wordpress/media]', err)
+    res.status(500).json({ error: err.message || 'Media upload failed' })
+  }
+})
+
+app.post('/api/publish/:articleId/wordpress', async (req, res) => {
+  try {
+    const { status = 'draft', categoryId, authorId, tagIds, featuredMediaId, wordpressSiteId } = req.body || {}
+    const result = await publishArticleToWordPress(req.params.articleId, { status, categoryId, authorId, tagIds, featuredMediaId, wordpressSiteId })
+    res.json({ data: { ...result, success: true } })
+  } catch (err) {
+    console.error('[POST /api/publish/:articleId/wordpress]', err)
+    res.status(500).json({ error: err.message || 'Publish failed' })
+  }
+})
+
+// ============ GLOBAL ERROR HANDLER ============
+
+app.use((err, req, res, next) => {
+  console.error('[500]', req.method, req.path, err.message)
+  console.error(err.stack)
+  res.status(500).json({ error: err.message || 'Internal server error' })
+})
+
+// ============ CRON SCHEDULER ============
+
+const cronJobs = new Map()
+
+function refreshCronJobs() {
+  for (const task of cronJobs.values()) task.stop()
+  cronJobs.clear()
+  const data = loadData()
+  const base = `http://localhost:${process.env.PORT || 4500}`
+  for (const source of data.sources || []) {
+    if (!isSourceActiveForCron(source, data)) continue
+    const schedule = (source.cronSchedule || '').trim()
+    if (!schedule) continue
+    if (!cron.validate(schedule)) {
+      console.warn(`[cron] Invalid schedule for source ${source.name} (${source.id}): ${schedule}`)
+      continue
+    }
+    const task = cron.schedule(schedule, async () => {
+      try {
+        const res = await fetch(`${base}/api/sources/${source.id}/trigger`, { method: 'POST' })
+        const json = await res.json().catch(() => ({}))
+        if (json.data?.scraped > 0) {
+          console.log(`[cron] ${source.name}: scraped ${json.data.scraped} articles`)
+        }
+      } catch (err) {
+        console.error(`[cron] ${source.name} trigger failed:`, err.message)
+      }
+    })
+    cronJobs.set(source.id, task)
+  }
+  console.log(`[cron] Scheduled ${cronJobs.size} source(s)`)
+}
+
+// ============ AUTO-CLEANUP: delete PENDING_REVIEW articles older than 48 h ============
+
+function runPendingCleanup() {
+  try {
+    const data = loadData()
+    const cutoff = new Date(Date.now() - 48 * 60 * 60 * 1000)
+    const before = (data.articles || []).length
+    data.articles = (data.articles || []).filter(a => {
+      if (!a || a.status !== 'PENDING_REVIEW') return true
+      const created = a.createdAt ? new Date(a.createdAt) : null
+      return !created || created >= cutoff
+    })
+    const deleted = before - data.articles.length
+    if (deleted > 0) {
+      saveData(data)
+      console.log(`[cleanup] Removed ${deleted} PENDING_REVIEW article(s) older than 48 h`)
+    }
+  } catch (err) {
+    console.error('[cleanup] Pending article cleanup failed:', err.message)
+  }
+}
+
+// Run every hour
+cron.schedule('0 * * * *', runPendingCleanup)
+
+// ============ AUTO-CLEANUP: delete scrape logs older than configured retention ============
+
+function runLogCleanup() {
+  try {
+    const hours = getConfig().logRetentionHours || 72
+    const cutoff = new Date(Date.now() - hours * 60 * 60 * 1000)
+    const data = loadData()
+    const before = (data.scrapeLogs || []).length
+    data.scrapeLogs = (data.scrapeLogs || []).filter(log => {
+      if (!log || !log.at) return false
+      const at = new Date(log.at)
+      return at >= cutoff
+    })
+    const deleted = before - data.scrapeLogs.length
+    if (deleted > 0) {
+      saveData(data)
+      console.log(`[cleanup] Removed ${deleted} scrape log(s) older than ${hours} h`)
+    }
+  } catch (err) {
+    console.error('[cleanup] Log cleanup failed:', err.message)
+  }
+}
+
+// Run log cleanup every 6 hours
+cron.schedule('0 */6 * * *', runLogCleanup)
+
+// ============ SERVER ============
+
+const PORT = process.env.PORT || 4500
+app.listen(PORT, () => {
+  const data = loadData()
+  if (runMigrations(data)) {
+    saveData(data)
+    console.log('[migration] Updated BGR India feed URL (bgr.in → bgr.com)')
+  }
+  console.log(`ContentFlow API running at http://localhost:${PORT}/api`)
+  refreshCronJobs()
+  // Run once on startup to clean up any stale pending articles and logs
+  runPendingCleanup()
+  runLogCleanup()
+})
