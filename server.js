@@ -1006,10 +1006,27 @@ function isSourceActiveForCron(source, data) {
   return anyUserActive || !!source.isActive
 }
 
+/** Compute source health for dashboard: lastFetchedAt, successRate, avgArticlesPerFetch, alert (not fetched in 24h). */
+function sourceHealth(source, scrapeLogs) {
+  const logs = (scrapeLogs || []).filter(l => l && l.sourceId === source.id).slice(0, 30)
+  const successCount = source.successCount ?? 0
+  const failCount = source.failCount ?? 0
+  const totalFetches = successCount + failCount
+  const successRate = totalFetches > 0 ? successCount / totalFetches : null
+  const scrapedCounts = logs.filter(l => l.success && typeof l.scraped === 'number').map(l => l.scraped)
+  const avgArticlesPerFetch = scrapedCounts.length > 0 ? scrapedCounts.reduce((a, b) => a + b, 0) / scrapedCounts.length : null
+  const lastFetchedAt = source.lastScrapedAt || (logs[0] && logs[0].at) || null
+  const lastFetchedMs = lastFetchedAt ? new Date(lastFetchedAt).getTime() : 0
+  const alert = !lastFetchedAt || (Date.now() - lastFetchedMs > 24 * 60 * 60 * 1000)
+  const healthStatus = source.isBlocked ? 'red' : alert ? 'yellow' : 'green'
+  return { lastFetchedAt, successRate, avgArticlesPerFetch: avgArticlesPerFetch != null ? Math.round(avgArticlesPerFetch * 10) / 10 : null, alert, healthStatus }
+}
+
 app.get('/api/sources', (req, res) => {
   try {
     const data = loadData()
     const userId = req.userId
+    const scrapeLogs = data.scrapeLogs || []
     const sources = (data.sources || []).map(s => {
       const pref = userId ? getUserSourcePref(data, userId, s.id) : null
       const customPrompt = pref?.customPrompt !== undefined ? pref.customPrompt : s.customPrompt
@@ -1019,6 +1036,7 @@ app.get('/api/sources', (req, res) => {
         customPrompt,
         isActive,
         counts: countArticlesBySource(data.articles || [], s.id),
+        health: sourceHealth(s, scrapeLogs),
       }
     })
     res.json({ data: sources })
@@ -1028,7 +1046,17 @@ app.get('/api/sources', (req, res) => {
   }
 })
 
-/** Detect feed format: RSS/ATOM, JSON_FEED, or HTML. Helps ensure library items use correct type. */
+/** Favicon URL from site origin (guess). */
+function getFaviconForUrl(url) {
+  try {
+    const u = new URL(url)
+    return `${u.origin}/favicon.ico`
+  } catch {
+    return null
+  }
+}
+
+/** Detect feed format: RSS/ATOM, JSON_FEED, or HTML. Return metadata (title, description, favicon) when applicable. */
 app.post('/api/sources/validate-url', async (req, res) => {
   try {
     const { url } = req.body || {}
@@ -1042,13 +1070,17 @@ app.post('/api/sources/validate-url', async (req, res) => {
     }
     const contentType = (resFetch.headers.get('content-type') || '').toLowerCase()
     const raw = await resFetch.text()
+    const favicon = getFaviconForUrl(u)
 
     // JSON Feed: JSON with items array
     if (contentType.includes('json') || raw.trim().startsWith('{')) {
       try {
         const json = JSON.parse(raw)
         if (Array.isArray(json.items) && json.items.length > 0) {
-          return res.json({ ok: true, type: 'JSON_FEED' })
+          const title = json.title || null
+          const description = (json.description || json.description_html) ? String(json.description || json.description_html).replace(/<[^>]+>/g, '').slice(0, 300) : null
+          const feedFavicon = json.favicon || json.icon || favicon
+          return res.json({ ok: true, type: 'JSON_FEED', metadata: { title, description, favicon: feedFavicon || favicon } })
         }
       } catch {
         // not valid JSON feed
@@ -1060,7 +1092,10 @@ app.post('/api/sources/validate-url', async (req, res) => {
       try {
         const feed = await parser.parseString(raw)
         if (feed?.items?.length) {
-          return res.json({ ok: true, type: 'RSS' })
+          const title = feed.title || null
+          const description = (feed.description || feed.itunes?.summary) ? String(feed.description || feed.itunes?.summary).replace(/<[^>]+>/g, '').slice(0, 300) : null
+          const feedFavicon = feed.image?.url || feed.itunes?.image || favicon
+          return res.json({ ok: true, type: 'RSS', metadata: { title, description, favicon: feedFavicon || favicon } })
         }
       } catch {
         // not valid RSS/ATOM
@@ -1069,7 +1104,7 @@ app.post('/api/sources/validate-url', async (req, res) => {
 
     // HTML: listing page (requires htmlListingConfig for scraping)
     if (contentType.includes('html') || raw.trim().toLowerCase().startsWith('<!doctype') || raw.trim().startsWith('<html')) {
-      return res.json({ ok: true, type: 'HTML_LISTING', note: 'Requires htmlListingConfig for scraping' })
+      return res.json({ ok: true, type: 'HTML_LISTING', note: 'Requires htmlListingConfig or URL + CSS selector for scraping', metadata: { title: null, description: null, favicon } })
     }
 
     return res.json({ ok: false, type: null, error: 'Feed not recognized as RSS, ATOM, JSON Feed, or HTML' })
@@ -1092,7 +1127,7 @@ const RSS_FALLBACK_MAP = {
 
 app.post('/api/sources', (req, res) => {
   try {
-    const { name, url, type, maxPerRun, cronSchedule, htmlListingConfig, fallbackUrl, fallbackHtmlListingConfig, customPrompt, defaultOutputLanguage, channel, category } = req.body
+    const { name, url, type, maxPerRun, cronSchedule, fetchInterval, htmlListingConfig, fallbackUrl, fallbackHtmlListingConfig, customPrompt, defaultOutputLanguage, channel, category, keywordWhitelist, keywordBlacklist, minArticleLength, maxArticleLength, languageFilter, maxArticleAgeDays, feedTitle, feedDescription, feedFavicon } = req.body
     if (!name || !url || !type) {
       return res.status(400).json({ error: 'name, url, and type are required' })
     }
@@ -1113,10 +1148,21 @@ app.post('/api/sources', (req, res) => {
     isBlocked: false,
     blockedReason: null,
     cronSchedule: (cronSchedule === '' || cronSchedule === null) ? '' : (cronSchedule || '0 */6 * * *'),
+    fetchInterval: (fetchInterval === '' || fetchInterval === null) ? '' : (fetchInterval || ''),
     lastScrapedAt: null,
     maxPerRun: Math.min(100, Math.max(1, parseInt(maxPerRun) || 20)),
     failCount: 0,
+    successCount: 0,
     createdAt: new Date().toISOString(),
+    keywordWhitelist: keywordWhitelist != null ? (Array.isArray(keywordWhitelist) ? keywordWhitelist.join(',') : String(keywordWhitelist)).trim() || null : null,
+    keywordBlacklist: keywordBlacklist != null ? (Array.isArray(keywordBlacklist) ? keywordBlacklist.join(',') : String(keywordBlacklist)).trim() || null : null,
+    minArticleLength: minArticleLength != null ? Math.max(0, parseInt(minArticleLength) || 0) : null,
+    maxArticleLength: maxArticleLength != null ? Math.max(0, parseInt(maxArticleLength) || 0) : null,
+    languageFilter: languageFilter ? String(languageFilter).trim() || null : null,
+    maxArticleAgeDays: maxArticleAgeDays != null ? Math.max(0, parseInt(maxArticleAgeDays) || 0) : null,
+    feedTitle: feedTitle ? String(feedTitle).trim() || null : null,
+    feedDescription: feedDescription ? String(feedDescription).trim() || null : null,
+    feedFavicon: feedFavicon ? String(feedFavicon).trim() || null : null,
   }
     if (!data.sources) data.sources = []
     data.sources.push(source)
@@ -1129,13 +1175,104 @@ app.post('/api/sources', (req, res) => {
   }
 })
 
+/** Bulk import sources. Body: { sources: [ { name, url, type? } ] }. Type auto-detected from URL if omitted. */
+app.post('/api/sources/import', async (req, res) => {
+  try {
+    const { sources: rawList } = req.body || {}
+    const list = Array.isArray(rawList) ? rawList : []
+    if (list.length === 0) return res.status(400).json({ error: 'sources array required' })
+    const data = loadData()
+    const created = []
+    const errors = []
+    for (let i = 0; i < list.length; i++) {
+      const row = list[i]
+      const name = (row.name != null ? String(row.name).trim() : '') || (row.url ? new URL(row.url).hostname : `Source ${i + 1}`)
+      const url = (row.url != null ? String(row.url).trim() : '') || ''
+      let type = (row.type && ['RSS', 'ATOM', 'HTML_LISTING', 'JSON_FEED'].includes(row.type)) ? row.type : null
+      if (!url || !url.startsWith('http')) {
+        errors.push({ index: i, name: name || url, error: 'Invalid or missing URL' })
+        continue
+      }
+      if (!type) {
+        try {
+          const resFetch = await fetchWithTimeout(url, { headers: FETCH_HEADERS }, 10000)
+          if (resFetch.ok) {
+            const ct = (resFetch.headers.get('content-type') || '').toLowerCase()
+            const raw = await resFetch.text()
+            if (ct.includes('json') || raw.trim().startsWith('{')) {
+              try {
+                const json = JSON.parse(raw)
+                if (Array.isArray(json.items)) type = 'JSON_FEED'
+              } catch {}
+            }
+            if (!type && (ct.includes('xml') || raw.startsWith('<?xml') || raw.startsWith('<rss') || raw.startsWith('<feed'))) {
+              try {
+                const feed = await parser.parseString(raw)
+                if (feed?.items?.length) type = 'RSS'
+              } catch {}
+            }
+            if (!type && (ct.includes('html') || raw.toLowerCase().startsWith('<!doctype'))) type = 'HTML_LISTING'
+          }
+        } catch (e) {
+          errors.push({ index: i, name, error: e.message || 'Could not detect feed type' })
+          continue
+        }
+        type = type || 'RSS'
+      }
+      const source = {
+        id: uuidv4(),
+        name,
+        url,
+        type,
+        htmlListingConfig: type === 'HTML_LISTING' && row.htmlListingConfig ? row.htmlListingConfig : undefined,
+        fallbackUrl: null,
+        fallbackHtmlListingConfig: null,
+        customPrompt: null,
+        defaultOutputLanguage: null,
+        channel: null,
+        category: null,
+        isActive: true,
+        isBlocked: false,
+        blockedReason: null,
+        cronSchedule: '',
+        fetchInterval: '',
+        lastScrapedAt: null,
+        maxPerRun: Math.min(100, Math.max(1, parseInt(row.maxPerRun) || 20)),
+        failCount: 0,
+        successCount: 0,
+        createdAt: new Date().toISOString(),
+        keywordWhitelist: null,
+        keywordBlacklist: null,
+        minArticleLength: null,
+        maxArticleLength: null,
+        languageFilter: null,
+        maxArticleAgeDays: null,
+        feedTitle: null,
+        feedDescription: null,
+        feedFavicon: null,
+      }
+      if (!data.sources) data.sources = []
+      data.sources.push(source)
+      created.push(source)
+    }
+    if (created.length > 0) {
+      saveData(data)
+      refreshCronJobs()
+    }
+    res.status(201).json({ data: { created: created.length, sources: created, errors } })
+  } catch (err) {
+    console.error('[POST /api/sources/import]', err)
+    res.status(500).json({ error: err.message || 'Failed to import sources' })
+  }
+})
+
 app.put('/api/sources/:id', (req, res) => {
   try {
     const data = loadData()
     const sources = data.sources || []
     const idx = sources.findIndex(s => s.id === req.params.id)
     if (idx === -1) return res.status(404).json({ error: 'Source not found' })
-  const { name, url, type, maxPerRun, cronSchedule, isActive, isBlocked, blockedReason, fallbackUrl, fallbackHtmlListingConfig, customPrompt, defaultOutputLanguage, channel, category } = req.body
+  const { name, url, type, maxPerRun, cronSchedule, fetchInterval, isActive, isBlocked, blockedReason, fallbackUrl, fallbackHtmlListingConfig, customPrompt, defaultOutputLanguage, channel, category, keywordWhitelist, keywordBlacklist, minArticleLength, maxArticleLength, languageFilter, maxArticleAgeDays, feedTitle, feedDescription, feedFavicon } = req.body
     if (name !== undefined) sources[idx].name = String(name).trim()
     if (url !== undefined) sources[idx].url = String(url).trim()
     if (type !== undefined) sources[idx].type = type
@@ -1146,11 +1283,21 @@ app.put('/api/sources/:id', (req, res) => {
     if (fallbackHtmlListingConfig !== undefined) sources[idx].fallbackHtmlListingConfig = sources[idx].fallbackUrl && fallbackHtmlListingConfig ? fallbackHtmlListingConfig : null
     if (maxPerRun !== undefined) sources[idx].maxPerRun = Math.min(100, Math.max(1, parseInt(maxPerRun) || 20))
     if (cronSchedule !== undefined) sources[idx].cronSchedule = typeof cronSchedule === 'string' ? cronSchedule.trim() : ''
+    if (fetchInterval !== undefined) sources[idx].fetchInterval = typeof fetchInterval === 'string' ? fetchInterval.trim() : ''
     if (isActive !== undefined) sources[idx].isActive = !!isActive
     if (customPrompt !== undefined) sources[idx].customPrompt = customPrompt ? String(customPrompt).trim() || null : null
     if (defaultOutputLanguage !== undefined) sources[idx].defaultOutputLanguage = defaultOutputLanguage || null
     if (channel !== undefined) sources[idx].channel = channel ? String(channel).trim() || null : null
     if (category !== undefined) sources[idx].category = category ? String(category).trim() || null : null
+    if (keywordWhitelist !== undefined) sources[idx].keywordWhitelist = keywordWhitelist != null ? (Array.isArray(keywordWhitelist) ? keywordWhitelist.join(',') : String(keywordWhitelist)).trim() || null : null
+    if (keywordBlacklist !== undefined) sources[idx].keywordBlacklist = keywordBlacklist != null ? (Array.isArray(keywordBlacklist) ? keywordBlacklist.join(',') : String(keywordBlacklist)).trim() || null : null
+    if (minArticleLength !== undefined) sources[idx].minArticleLength = minArticleLength != null ? Math.max(0, parseInt(minArticleLength) || 0) : null
+    if (maxArticleLength !== undefined) sources[idx].maxArticleLength = maxArticleLength != null ? Math.max(0, parseInt(maxArticleLength) || 0) : null
+    if (languageFilter !== undefined) sources[idx].languageFilter = languageFilter ? String(languageFilter).trim() || null : null
+    if (maxArticleAgeDays !== undefined) sources[idx].maxArticleAgeDays = maxArticleAgeDays != null ? Math.max(0, parseInt(maxArticleAgeDays) || 0) : null
+    if (feedTitle !== undefined) sources[idx].feedTitle = feedTitle ? String(feedTitle).trim() || null : null
+    if (feedDescription !== undefined) sources[idx].feedDescription = feedDescription ? String(feedDescription).trim() || null : null
+    if (feedFavicon !== undefined) sources[idx].feedFavicon = feedFavicon ? String(feedFavicon).trim() || null : null
     if (isBlocked !== undefined) {
       sources[idx].isBlocked = !!isBlocked
       sources[idx].blockedReason = isBlocked ? (sources[idx].blockedReason || null) : null
@@ -1263,6 +1410,28 @@ app.post('/api/sources/:id/trigger', async (req, res) => {
       if (dedupeAcrossSources && title) allHeadlinesForSimilarity.push({ title })
     }
 
+    const passesSourceFilters = (item) => {
+      const title = (item.title || '').trim()
+      const desc = (item.description || '').trim()
+      const text = `${title} ${desc}`.toLowerCase()
+      const wordCount = text.split(/\s+/).filter(Boolean).length
+      if (source.keywordWhitelist) {
+        const keywords = source.keywordWhitelist.split(',').map(k => k.trim().toLowerCase()).filter(Boolean)
+        if (keywords.length > 0 && !keywords.some(k => text.includes(k))) return false
+      }
+      if (source.keywordBlacklist) {
+        const keywords = source.keywordBlacklist.split(',').map(k => k.trim().toLowerCase()).filter(Boolean)
+        if (keywords.some(k => text.includes(k))) return false
+      }
+      if (source.minArticleLength != null && source.minArticleLength > 0 && wordCount < source.minArticleLength) return false
+      if (source.maxArticleLength != null && source.maxArticleLength > 0 && wordCount > source.maxArticleLength) return false
+      if (source.maxArticleAgeDays != null && source.maxArticleAgeDays > 0 && item.publishedAt) {
+        const pub = new Date(item.publishedAt)
+        if (!isNaN(pub.getTime()) && (Date.now() - pub.getTime() > source.maxArticleAgeDays * 24 * 60 * 60 * 1000)) return false
+      }
+      return true
+    }
+
     if (source.type === 'HTML_LISTING') {
       const listingUrls = source.url.split(/[,\s]+/).map(u => u.trim()).filter(Boolean)
       const config = source.htmlListingConfig || {}
@@ -1273,6 +1442,8 @@ app.post('/api/sources/:id/trigger', async (req, res) => {
           if (items.length >= maxRun) break
           if (isDuplicate(item.url, item.title)) {
             duplicatesSkipped++
+          } else if (!passesSourceFilters({ title: item.title, description: item.description || null, publishedAt: null })) {
+            // filtered by source rules
           } else {
             items.push(item)
             markSeen(item.url, item.title)
@@ -1280,7 +1451,7 @@ app.post('/api/sources/:id/trigger', async (req, res) => {
         }
       }
     } else if (source.type === 'JSON_FEED') {
-      const res = await fetchWithRetry(source.url, { headers: FETCH_HEADERS }, { maxRetries: 1, timeoutMs: 15000 })
+      const res = await fetchWithRetry(source.url, { headers: FETCH_HEADERS }, { maxRetries: 3, timeoutMs: 15000 })
       if (!res.ok) throw new Error(`JSON Feed fetch failed: ${res.status}`)
       const raw = await res.text()
       const json = JSON.parse(raw)
@@ -1298,22 +1469,16 @@ app.post('/api/sources/:id/trigger', async (req, res) => {
         const content = item.content_html || item.content_text || item.summary || ''
         const desc = (item.summary || content || '').replace(/<[^>]+>/g, '').slice(0, 500) || null
         const author = Array.isArray(item.authors) && item.authors[0] ? item.authors[0].name : null
-        items.push({
-          title,
-          url: link,
-          description: desc,
-          author,
-          publishedAt: item.date_published || null,
-          image: item.image || (item.attachments?.[0]?.url) || null,
-          siteName: feedTitle,
-        })
+        const obj = { title, url: link, description: desc, author, publishedAt: item.date_published || null, image: item.image || (item.attachments?.[0]?.url) || null, siteName: feedTitle }
+        if (!passesSourceFilters(obj)) continue
+        items.push(obj)
         markSeen(link, title)
       }
     } else {
       let rssFailed = false
       let rssErr = null
       try {
-        const res = await fetchWithRetry(source.url, { headers: RSS_FETCH_HEADERS }, { maxRetries: 2, timeoutMs: 22000 })
+        const res = await fetchWithRetry(source.url, { headers: RSS_FETCH_HEADERS }, { maxRetries: 3, timeoutMs: 22000 })
         if (!res.ok) {
           rssErr = new Error(`RSS fetch failed: ${res.status}`)
           throw rssErr
@@ -1341,7 +1506,7 @@ app.post('/api/sources/:id/trigger', async (req, res) => {
             continue
           }
           const content = item.content || item.contentSnippet || item.summary || ''
-          items.push({
+          const obj = {
             title,
             url: link,
             description: (item.contentSnippet || item.summary || content || '').slice(0, 500) || null,
@@ -1349,7 +1514,9 @@ app.post('/api/sources/:id/trigger', async (req, res) => {
             publishedAt: item.pubDate || item.isoDate || null,
             image: item.enclosure?.url || item['media:content']?.['@']?.url || null,
             siteName: feed.title || source.name || null,
-          })
+          }
+          if (!passesSourceFilters(obj)) continue
+          items.push(obj)
           markSeen(link, title)
         }
       } catch (e) {
@@ -1364,6 +1531,8 @@ app.post('/api/sources/:id/trigger', async (req, res) => {
             if (items.length >= maxRun) break
             if (isDuplicate(item.url, item.title)) {
               duplicatesSkipped++
+            } else if (!passesSourceFilters({ title: item.title, description: null, publishedAt: null })) {
+              // filtered
             } else {
               items.push({
                 title: item.title,
@@ -1410,6 +1579,8 @@ app.post('/api/sources/:id/trigger', async (req, res) => {
         lockExpiresAt: null,
         source: { id: source.id, name: source.name },
         category: source.category || null,
+        isRead: false,
+        isStarred: false,
       }
       data.articles.push(article)
       newArticles.push(article)
@@ -1417,6 +1588,7 @@ app.post('/api/sources/:id/trigger', async (req, res) => {
 
     source.lastScrapedAt = new Date().toISOString()
     source.failCount = 0
+    source.successCount = (source.successCount || 0) + 1
     saveData(data)
 
     const fullFetchLimit = 5
@@ -1548,7 +1720,13 @@ app.get('/api/inbox', (req, res) => {
   try {
     const data = loadData()
     let articles = [...(data.articles || [])]
-    const { status, page = 1, limit = 30, search, category, fromDate, toDate, published, activeSourcesOnly } = req.query
+    const { status, page = 1, limit = 30, search, category, fromDate, toDate, published, activeSourcesOnly, sourceId, isRead, isStarred } = req.query
+
+    if (sourceId) articles = articles.filter(a => a && a.sourceId === sourceId)
+    if (isRead === '1' || isRead === 'true') articles = articles.filter(a => a && a.isRead === true)
+    if (isRead === '0' || isRead === 'false') articles = articles.filter(a => a && !a.isRead)
+    if (isStarred === '1' || isStarred === 'true') articles = articles.filter(a => a && a.isStarred === true)
+    if (isStarred === '0' || isStarred === 'false') articles = articles.filter(a => a && !a.isStarred)
 
     if (activeSourcesOnly === '1' || activeSourcesOnly === 'true') {
       const userId = req.userId
@@ -1876,6 +2054,84 @@ app.post('/api/inbox/:id/rewrite', async (req, res) => {
   }
 })
 
+app.patch('/api/inbox/:id/read', (req, res) => {
+  try {
+    const data = loadData()
+    const article = (data.articles || []).find(a => a && a.id === req.params.id)
+    if (!article) return res.status(404).json({ error: 'Article not found' })
+    const read = req.body?.read !== false
+    article.isRead = !!read
+    saveData(data)
+    res.json({ data: { id: article.id, isRead: article.isRead } })
+  } catch (err) {
+    console.error('[PATCH /api/inbox/:id/read]', err)
+    res.status(500).json({ error: err.message || 'Failed to update read status' })
+  }
+})
+
+app.patch('/api/inbox/:id/star', (req, res) => {
+  try {
+    const data = loadData()
+    const article = (data.articles || []).find(a => a && a.id === req.params.id)
+    if (!article) return res.status(404).json({ error: 'Article not found' })
+    const starred = req.body?.starred !== false
+    article.isStarred = !!starred
+    saveData(data)
+    res.json({ data: { id: article.id, isStarred: article.isStarred } })
+  } catch (err) {
+    console.error('[PATCH /api/inbox/:id/star]', err)
+    res.status(500).json({ error: err.message || 'Failed to update star status' })
+  }
+})
+
+app.post('/api/inbox/bulk', async (req, res) => {
+  try {
+    const data = loadData()
+    const { action, ids } = req.body || {}
+    const idList = Array.isArray(ids) ? ids.filter(Boolean) : []
+    if (!action || idList.length === 0) return res.status(400).json({ error: 'action and ids (array) required' })
+    const allowed = ['delete', 'rewrite', 'markRead', 'markUnread', 'star', 'unstar']
+    if (!allowed.includes(action)) return res.status(400).json({ error: `action must be one of: ${allowed.join(', ')}` })
+    const articles = (data.articles || []).filter(a => a && idList.includes(a.id))
+    const results = { processed: 0, errors: [] }
+    if (action === 'delete') {
+      data.articles = (data.articles || []).filter(a => !idList.includes(a.id))
+      results.processed = articles.length
+      saveData(data)
+    } else if (action === 'markRead' || action === 'markUnread') {
+      const read = action === 'markRead'
+      for (const a of articles) {
+        a.isRead = read
+        results.processed++
+      }
+      saveData(data)
+    } else if (action === 'star' || action === 'unstar') {
+      const starred = action === 'star'
+      for (const a of articles) {
+        a.isStarred = starred
+        results.processed++
+      }
+      saveData(data)
+    } else if (action === 'rewrite') {
+      const base = `http://localhost:${process.env.PORT || 4500}`
+      const auth = req.headers?.authorization || ''
+      for (const a of articles) {
+        try {
+          const r = await fetch(`${base}/api/inbox/${a.id}/rewrite`, { method: 'POST', headers: auth ? { Authorization: auth } : {} })
+          if (r.ok) results.processed++
+          else results.errors.push({ id: a.id, error: (await r.json().catch(() => ({}))).error || r.statusText })
+        } catch (e) {
+          results.errors.push({ id: a.id, error: e.message || 'Rewrite failed' })
+        }
+      }
+    }
+    res.json({ data: results })
+  } catch (err) {
+    console.error('[POST /api/inbox/bulk]', err)
+    res.status(500).json({ error: err.message || 'Bulk action failed' })
+  }
+})
+
 app.delete('/api/inbox/:id', (req, res) => {
   try {
     const data = loadData()
@@ -1893,7 +2149,7 @@ app.delete('/api/inbox/:id', (req, res) => {
 
 // ============ REWRITE PIPELINE ============
 
-const PASS_ORDER = ['full', 'shortnews', 'char120', 'char65', 'keywords']
+const PASS_ORDER = ['full', 'shortnews', 'char120', 'char65', 'keywords', 'social_caption', 'push_notification']
 
 function createEmptyPass(id, label, description, wpField, charLimit) {
   return {
@@ -1911,11 +2167,68 @@ function createEmptyPass(id, label, description, wpField, charLimit) {
 function initRewritePasses() {
   return [
     createEmptyPass('full', 'Full Article', 'Complete rewrite → WP post_content', 'post_content'),
-    createEmptyPass('shortnews', 'Short News', 'Brief summary → WP post_excerpt', 'post_excerpt'),
+    createEmptyPass('shortnews', 'Short Summary', '2–3 paragraph summary → WP post_excerpt', 'post_excerpt'),
     createEmptyPass('char120', '120 Char', 'Meta description / OG tag', 'meta_description', 120),
     createEmptyPass('char65', '65 Char', 'SEO title / Twitter headline', 'seo_title', 65),
-    createEmptyPass('keywords', 'Keywords', 'WP tags / categories', 'post_tags'),
+    createEmptyPass('keywords', '5 Keywords', '5 keyword tags', 'post_tags'),
+    createEmptyPass('social_caption', 'Social Caption', 'Twitter/X, LinkedIn, WhatsApp caption', 'social_caption'),
+    createEmptyPass('push_notification', 'Push (60 char)', 'Push notification text, 60 chars', 'push_notification', 60),
   ]
+}
+
+/** Strip HTML and get plain text for metrics */
+function stripHtml(html) {
+  if (!html || typeof html !== 'string') return ''
+  return html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
+}
+
+/** Approximate syllables in English text (for Flesch-Kincaid) */
+function countSyllables(text) {
+  const t = stripHtml(text).toLowerCase()
+  let count = 0
+  const words = t.split(/\s+/).filter(Boolean)
+  for (const w of words) {
+    if (w.length <= 2) { count += 1; continue }
+    const v = w.match(/[aeiouy]+/g)
+    count += (v && v.length) || 1
+  }
+  return count
+}
+
+/** Flesch-Kincaid Reading Ease (0-100, higher = easier) */
+function fleschKincaid(text) {
+  const plain = stripHtml(text)
+  const words = plain.split(/\s+/).filter(Boolean)
+  const sentences = Math.max(1, (plain.match(/[.!?]+/g) || []).length)
+  const syllables = countSyllables(plain)
+  const w = words.length
+  if (w < 5) return null
+  const score = 206.835 - 1.015 * (w / sentences) - 84.6 * (syllables / w)
+  return Math.round(Math.max(0, Math.min(100, score)) * 10) / 10
+}
+
+/** Simple SEO score 0-100: title length 50-60, content length, keyword in title */
+function seoScore(title, content) {
+  const t = (title || '').trim()
+  const c = stripHtml(content || '')
+  const words = c.split(/\s+/).filter(Boolean)
+  let score = 50
+  if (t.length >= 50 && t.length <= 60) score += 25
+  else if (t.length >= 30 && t.length <= 70) score += 15
+  if (words.length >= 300) score += 25
+  else if (words.length >= 150) score += 15
+  return Math.min(100, score)
+}
+
+/** Similarity % (0-100) between two texts (word overlap); lower = more original */
+function similarityPercent(orig, rewritten) {
+  const a = new Set(stripHtml(orig || '').toLowerCase().split(/\s+/).filter(Boolean))
+  const b = new Set(stripHtml(rewritten || '').toLowerCase().split(/\s+/).filter(Boolean))
+  if (a.size === 0 && b.size === 0) return 0
+  let inter = 0
+  for (const w of a) { if (b.has(w)) inter++ }
+  const union = a.size + b.size - inter
+  return union === 0 ? 0 : Math.round((inter / union) * 1000) / 10
 }
 
 async function callOpenAI(apiKey, prompt, maxTokens = 500, model) {
@@ -1942,7 +2255,10 @@ const NEWSPIN_FOOTER = `<h4><em>Long or Short, get news the way you like. No ads
 <h4><em>App Store – <a href="https://apps.apple.com/in/app/newspin/id6746449540">https://apps.apple.com/in/app/newspin/id6746449540</a></em></h4>
 <h4><em>Google Play Store – <a href="https://play.google.com/store/apps/details?id=com.inventifweb.newspin&pcampaignid=web_share">https://play.google.com/store/apps/details?id=com.inventifweb.newspin&pcampaignid=web_share</a></em></h4>`
 
-const LANG_NAMES = { english: 'English', hindi: 'Hindi', gujarati: 'Gujarati', marathi: 'Marathi', tamil: 'Tamil', telugu: 'Telugu', bengali: 'Bengali', kannada: 'Kannada', malayalam: 'Malayalam', punjabi: 'Punjabi', urdu: 'Urdu', odia: 'Odia', assamese: 'Assamese' }
+const LANG_NAMES = { english: 'English', hindi: 'Hindi', hinglish: 'Hinglish', gujarati: 'Gujarati', marathi: 'Marathi', tamil: 'Tamil', telugu: 'Telugu', bengali: 'Bengali', kannada: 'Kannada', malayalam: 'Malayalam', punjabi: 'Punjabi', urdu: 'Urdu', odia: 'Odia', assamese: 'Assamese' }
+
+const REWRITE_TONES = { breaking_news: 'Breaking News', analytical: 'Analytical', seo_blog: 'SEO Blog', social_media: 'Social Media', newsletter: 'Newsletter' }
+const REWRITE_AUDIENCES = { general: 'General', business: 'Business', youth: 'Youth', regional: 'Regional' }
 
 function buildFormatInstruction(headingTag, subheadingTag, paragraphTag) {
   const h = (headingTag || 'h1').toLowerCase()
@@ -1965,21 +2281,25 @@ function buildFormatInstruction(headingTag, subheadingTag, paragraphTag) {
 }
 
 const DEFAULT_PROMPTS = {
-  full: (lang, title, content, headingTag, subheadingTag, paragraphTag) => {
+  full: (lang, title, content, headingTag, subheadingTag, paragraphTag, tone, audience, customInstr, targetWords) => {
     const formatInstr = buildFormatInstruction(headingTag, subheadingTag, paragraphTag)
     const langName = LANG_NAMES[lang] || lang
     const isHindi = lang === 'hindi'
-    const isEnglish = lang === 'english'
-    const baseHindi = `आप एक पेशेवर भारतीय समाचार संपादक हैं। इस लेख को पूरी तरह से मूल, तथ्यात्मक, तटस्थ हिंदी समाचार लेख (580 शब्द) में फिर से लिखें।\n\n${formatInstr}\n\nकोई राय, स्रोत या "रिपोर्ट" नहीं। यदि इनपुट अंग्रेजी में है तो हिंदी में अनुवाद करें। Output ONLY the raw HTML article.\n\nशीर्षक: ${title}\n\nसामग्री: ${content}`
-    const baseEnglish = `You are a professional Indian news editor. Rewrite this into a completely original, factual, neutral ${langName} news article (580 words).\n\n${formatInstr}\n\nNo opinions, sources, or "report". If input is in another language, translate to ${langName}. Output ONLY the raw HTML article.\n\nTitle: ${title}\n\nContent: ${content}`
+    const isHinglish = lang === 'hinglish'
+    const wordTarget = (targetWords && targetWords >= 100 && targetWords <= 2000) ? targetWords : 580
+    const toneInstr = tone && REWRITE_TONES[tone] ? `Tone: ${REWRITE_TONES[tone]}. ` : ''
+    const audienceInstr = audience && REWRITE_AUDIENCES[audience] ? `Target audience: ${REWRITE_AUDIENCES[audience]}. ` : ''
+    const extraInstr = (customInstr && String(customInstr).trim()) ? `Additional instruction: ${String(customInstr).trim()}. ` : ''
+    const baseHindi = `आप एक पेशेवर भारतीय समाचार संपादक हैं। इस लेख को पूरी तरह से मूल, तथ्यात्मक, तटस्थ हिंदी समाचार लेख (लगभग ${wordTarget} शब्द) में फिर से लिखें। ${toneInstr}${audienceInstr}${extraInstr}\n\n${formatInstr}\n\nकोई राय, स्रोत या "रिपोर्ट" नहीं। Output ONLY the raw HTML article.\n\nशीर्षक: ${title}\n\nसामग्री: ${content}`
+    const baseEnglish = `You are a professional Indian news editor. Rewrite this into a completely original, factual, neutral ${langName} news article (approximately ${wordTarget} words). ${toneInstr}${audienceInstr}${extraInstr}\n\n${formatInstr}\n\nNo opinions, sources, or "report". If input is in another language, translate to ${langName}. Output ONLY the raw HTML article.\n\nTitle: ${title}\n\nContent: ${content}`
+    if (isHinglish) return baseEnglish.replace(langName, 'Hinglish (mix of Hindi and English)')
     if (isHindi) return baseHindi
-    if (isEnglish) return baseEnglish
     return baseEnglish
   },
   shortnews: (lang, fullText) => {
     const langName = LANG_NAMES[lang] || lang
-    if (lang === 'hindi') return `इस लेख का एक स्पष्ट, तटस्थ परिचयात्मक पैराग्राफ (अधिकतम 59 शब्द) लिखें। पेशेवर हिंदी। मुख्य तथ्यों को बनाए रखें। शीर्षक दोहराएं नहीं। केवल पैराग्राफ लौटाएं।\n\n${fullText}`
-    return `Write one clear, neutral introductory paragraph (max 59 words) summarising this article. Output in ${langName}. Preserve key facts. Do not repeat headline. Return only the paragraph.\n\n${fullText}`
+    if (lang === 'hindi') return `इस लेख का स्पष्ट, तटस्थ 2-3 पैराग्राफ सारांश लिखें। पेशेवर हिंदी। मुख्य तथ्यों को बनाए रखें। केवल पैराग्राफ लौटाएं।\n\n${fullText}`
+    return `Write a clear, neutral 2-3 paragraph summary of this article. Output in ${langName}. Preserve key facts. Return only the paragraphs.\n\n${fullText}`
   },
   char120: (lang, fullText) => {
     const langName = LANG_NAMES[lang] || lang
@@ -1992,8 +2312,18 @@ const DEFAULT_PROMPTS = {
     return `Write one clear, factual news headline (max 65 chars). Output in ${langName}. Neutral, SEO-friendly. Return only the headline.\n\n${fullText}`
   },
   keywords: (lang, fullText) => {
-    if (lang === 'hindi') return `इस लेख से सबसे महत्वपूर्ण 2-4 शब्द SEO फोकस कीवर्ड निकालें। केवल कीवर्ड लौटाएं।\n\n${fullText}`
-    return `Extract the most important 2-4 word SEO focus keyphrase from this article. Return ONLY the keyphrase, nothing else.\n\n${fullText}`
+    if (lang === 'hindi') return `इस लेख से 5 सबसे महत्वपूर्ण SEO कीवर्ड/टैग निकालें। कॉमा से अलग। केवल कीवर्ड लौटाएं।\n\n${fullText}`
+    return `Extract 5 most important SEO keywords/tags from this article. Comma-separated. Return ONLY the keywords, nothing else.\n\n${fullText}`
+  },
+  social_caption: (lang, fullText) => {
+    const langName = LANG_NAMES[lang] || lang
+    if (lang === 'hindi') return `इस लेख के लिए Twitter/X, LinkedIn और WhatsApp पर शेयर करने के लिए एक संक्षिप्त, आकर्षक कैप्शन (2-3 वाक्य) लिखें। हैशटैग शामिल करें। ${langName}।\n\n${fullText}`
+    return `Write a short, engaging social media caption (2-3 sentences) for Twitter/X, LinkedIn and WhatsApp for this article. Include hashtags. Output in ${langName}.\n\n${fullText}`
+  },
+  push_notification: (lang, fullText) => {
+    const langName = LANG_NAMES[lang] || lang
+    if (lang === 'hindi') return `इस लेख के लिए मोबाइल पुश नोटिफिकेशन पाठ (अधिकतम 60 वर्ण) लिखें। क्रिया से शुरू करें। ${langName}।\n\n${fullText}`
+    return `Write a mobile push notification text (max 60 chars) for this article. Start with a verb. Output in ${langName}.\n\n${fullText}`
   },
 }
 
@@ -2004,18 +2334,26 @@ function buildPrompt(passId, lang, customPrompt, article, content, fullArticleTe
   const headingTag = opts.headingFormat || 'h1'
   const subheadingTag = opts.subheadingFormat || 'h2'
   const paragraphTag = opts.paragraphTag || 'h4'
+  const tone = opts.tone || null
+  const audience = opts.targetAudience || null
+  const customInstr = opts.customInstruction || null
+  const targetWords = opts.targetWordCount != null ? parseInt(opts.targetWordCount, 10) : null
 
   if (customPrompt && passId === 'full') {
-    const prompt = customPrompt
+    let prompt = customPrompt
       .replace(/\{\{LANGUAGE\}\}/gi, LANG_NAMES[langKey] || langKey)
       .replace(/\{\{TITLE\}\}/gi, title)
       .replace(/\{\{CONTENT\}\}/gi, content)
+    if (tone || audience || customInstr || targetWords) {
+      const extra = [tone && `Tone: ${REWRITE_TONES[tone]}`, audience && `Audience: ${REWRITE_AUDIENCES[audience]}`, customInstr, targetWords && `Length: ~${targetWords} words`].filter(Boolean).join('. ')
+      if (extra) prompt = prompt + '\n\n' + extra
+    }
     return prompt
   }
 
   const builder = DEFAULT_PROMPTS[passId]
   if (!builder) return ''
-  if (passId === 'full') return builder(langKey, title, content, headingTag, subheadingTag, paragraphTag)
+  if (passId === 'full') return builder(langKey, title, content, headingTag, subheadingTag, paragraphTag, tone, audience, customInstr, targetWords)
   return builder(langKey, fullText)
 }
 
@@ -2029,8 +2367,8 @@ async function runPass(apiKey, article, pass, fullArticleText, opts = {}) {
   const prompt = buildPrompt(pass.id, lang, customPrompt, article, content, fullArticleText, opts)
   if (!prompt) return ''
 
-  const charLimits = { char120: 50, char65: 20 }
-  const maxTokens = charLimits[pass.id] || (pass.id === 'full' ? 2000 : 100)
+  const charLimits = { char120: 50, char65: 20, push_notification: 30 }
+  const maxTokens = charLimits[pass.id] || (pass.id === 'full' ? 2500 : pass.id === 'shortnews' ? 300 : pass.id === 'social_caption' ? 150 : 100)
   let out = await callOpenAI(apiKey, prompt, maxTokens)
 
   if (pass.charLimit && out.length > pass.charLimit) {
@@ -2083,7 +2421,7 @@ app.post('/api/rewrite/:articleId/start', async (req, res) => {
     if (!apiKey) {
       return res.status(503).json({ error: 'Set OpenAI API key in Settings to enable AI rewrite' })
     }
-    const { outputLanguage, customPrompt, headingFormat, subheadingFormat, paragraphTag } = req.body || {}
+    const { outputLanguage, customPrompt, headingFormat, subheadingFormat, paragraphTag, tone, targetAudience, customInstruction, targetWordCount } = req.body || {}
     const data = loadData()
     const articles = data.articles || []
     const sources = data.sources || []
@@ -2102,8 +2440,25 @@ app.post('/api/rewrite/:articleId/start', async (req, res) => {
     const promptOverride = customPrompt ?? userPref?.customPrompt ?? source?.customPrompt ?? getConfig().globalPrompt ?? null
 
     const rewrite = article.rewrite || { articleId: article.id, passes: initRewritePasses(), startedAt: null, completedAt: null }
+    const existingIds = new Set((rewrite.passes || []).map(p => p.id))
+    const passDefs = [
+      ['full', 'Full Article', 'Complete rewrite → WP post_content', 'post_content', undefined],
+      ['shortnews', 'Short Summary', '2–3 paragraph summary → WP post_excerpt', 'post_excerpt', undefined],
+      ['char120', '120 Char', 'Meta description / OG tag', 'meta_description', 120],
+      ['char65', '65 Char', 'SEO title / Twitter headline', 'seo_title', 65],
+      ['keywords', '5 Keywords', '5 keyword tags', 'post_tags', undefined],
+      ['social_caption', 'Social Caption', 'Twitter/X, LinkedIn, WhatsApp caption', 'social_caption', undefined],
+      ['push_notification', 'Push (60 char)', 'Push notification text, 60 chars', 'push_notification', 60],
+    ]
+    for (const [id, label, desc, wpField, charLimit] of passDefs) {
+      if (!existingIds.has(id)) rewrite.passes.push(createEmptyPass(id, label, desc, wpField, charLimit))
+    }
     rewrite.outputLanguage = lang
     rewrite.customPrompt = promptOverride
+    rewrite.tone = tone || null
+    rewrite.targetAudience = targetAudience || null
+    rewrite.customInstruction = (customInstruction && String(customInstruction).trim()) ? String(customInstruction).trim() : null
+    rewrite.targetWordCount = (targetWordCount != null && targetWordCount >= 100 && targetWordCount <= 2000) ? parseInt(targetWordCount, 10) : null
     article.rewrite = rewrite
     article.rewriteStatus = 'RUNNING'
     rewrite.startedAt = new Date().toISOString()
@@ -2116,8 +2471,13 @@ app.post('/api/rewrite/:articleId/start', async (req, res) => {
       headingFormat: headingFormat || 'h1',
       subheadingFormat: subheadingFormat || 'h2',
       paragraphTag: paragraphTag || 'h4',
+      tone: rewrite.tone,
+      targetAudience: rewrite.targetAudience,
+      customInstruction: rewrite.customInstruction,
+      targetWordCount: rewrite.targetWordCount,
     }
-    res.json({ data: { ...rewrite, articleId: article.id } })
+    const waitForDone = req.query.wait === '1' || req.query.wait === 'true'
+    if (!waitForDone) res.json({ data: { ...rewrite, articleId: article.id } })
 
     let fullArticleText = ''
     for (const passId of PASS_ORDER) {
@@ -2140,6 +2500,19 @@ app.post('/api/rewrite/:articleId/start', async (req, res) => {
     }
     article.rewriteStatus = rewrite.passes.every(p => p.status === 'DONE') ? 'DONE' : 'FAILED'
     rewrite.completedAt = new Date().toISOString()
+    if (article.rewriteStatus === 'DONE') {
+      const fullPass = rewrite.passes.find(p => p.id === 'full')
+      const origContent = article.fullContent || article.description || article.title || ''
+      const rewrittenContent = fullPass?.output || ''
+      const wordCount = rewrittenContent ? stripHtml(rewrittenContent).split(/\s+/).filter(Boolean).length : 0
+      rewrite.quality = {
+        wordCount,
+        readTime: Math.max(1, Math.ceil(wordCount / 200)),
+        fleschKincaid: fleschKincaid(rewrittenContent),
+        seoScore: fullPass ? seoScore(article.title, rewrittenContent) : null,
+        similarityPercent: similarityPercent(origContent, rewrittenContent),
+      }
+    }
     saveData(data)
 
     if (article.rewriteStatus === 'DONE' && getConfig().autoPublishOnRewriteDone) {
@@ -2151,6 +2524,7 @@ app.post('/api/rewrite/:articleId/start', async (req, res) => {
         console.error('[auto-publish] Failed:', err.message)
       }
     }
+    if (waitForDone) res.json({ data: { ...rewrite, articleId: article.id } })
   } catch (err) {
     console.error('[POST /api/rewrite/:articleId/start]', err)
     res.status(500).json({ error: err.message || 'Failed to start rewrite' })
@@ -2159,7 +2533,7 @@ app.post('/api/rewrite/:articleId/start', async (req, res) => {
 
 app.post('/api/rewrite/:articleId/rerun', async (req, res) => {
   try {
-    const { passIds, outputLanguage, customPrompt, headingFormat, subheadingFormat, paragraphTag } = req.body || {}
+    const { passIds, outputLanguage, customPrompt, headingFormat, subheadingFormat, paragraphTag, tone, targetAudience, customInstruction, targetWordCount } = req.body || {}
     const ids = Array.isArray(passIds) ? passIds : []
     if (ids.length === 0) return res.status(400).json({ error: 'passIds array required' })
 
@@ -2175,6 +2549,10 @@ app.post('/api/rewrite/:articleId/rerun', async (req, res) => {
     const rewrite = article.rewrite || { articleId: article.id, passes: initRewritePasses() }
     if (outputLanguage !== undefined) rewrite.outputLanguage = outputLanguage
     if (customPrompt !== undefined) rewrite.customPrompt = customPrompt ? String(customPrompt).trim() || null : null
+    if (tone !== undefined) rewrite.tone = tone || null
+    if (targetAudience !== undefined) rewrite.targetAudience = targetAudience || null
+    if (customInstruction !== undefined) rewrite.customInstruction = (customInstruction && String(customInstruction).trim()) ? String(customInstruction).trim() : null
+    if (targetWordCount !== undefined) rewrite.targetWordCount = (targetWordCount >= 100 && targetWordCount <= 2000) ? parseInt(targetWordCount, 10) : null
     article.rewrite = rewrite
     article.rewriteStatus = 'RUNNING'
     saveData(data)
@@ -2187,6 +2565,10 @@ app.post('/api/rewrite/:articleId/rerun', async (req, res) => {
       headingFormat: headingFormat ?? 'h1',
       subheadingFormat: subheadingFormat ?? 'h2',
       paragraphTag: paragraphTag ?? 'h4',
+      tone: rewrite.tone,
+      targetAudience: rewrite.targetAudience,
+      customInstruction: rewrite.customInstruction,
+      targetWordCount: rewrite.targetWordCount,
     }
 
     for (const passId of ids) {
@@ -2243,6 +2625,204 @@ app.put('/api/rewrite/:articleId/pass/:passId', (req, res) => {
   } catch (err) {
     console.error('[PUT /api/rewrite/:articleId/pass/:passId]', err)
     res.status(500).json({ error: err.message || 'Failed to update pass' })
+  }
+})
+
+app.get('/api/rewrite/:articleId/versions', (req, res) => {
+  try {
+    const data = loadData()
+    const article = (data.articles || []).find(a => a && a.id === req.params.articleId)
+    if (!article) return res.status(404).json({ error: 'Article not found' })
+    const versions = article.rewriteVersions || []
+    res.json({ data: versions })
+  } catch (err) {
+    console.error('[GET /api/rewrite/:articleId/versions]', err)
+    res.status(500).json({ error: err.message || 'Failed to load versions' })
+  }
+})
+
+app.post('/api/rewrite/:articleId/versions', (req, res) => {
+  try {
+    const data = loadData()
+    const article = (data.articles || []).find(a => a && a.id === req.params.articleId)
+    if (!article) return res.status(404).json({ error: 'Article not found' })
+    const rewrite = article.rewrite
+    if (!rewrite || !rewrite.passes || rewrite.passes.length === 0) return res.status(400).json({ error: 'No rewrite to save' })
+    const label = (req.body?.label && String(req.body.label).trim()) || `Draft ${(article.rewriteVersions || []).length + 1}`
+    if (!article.rewriteVersions) article.rewriteVersions = []
+    const version = {
+      id: uuidv4(),
+      label,
+      createdAt: new Date().toISOString(),
+      passes: JSON.parse(JSON.stringify(rewrite.passes)),
+    }
+    article.rewriteVersions.unshift(version)
+    article.rewriteVersions = article.rewriteVersions.slice(0, 50)
+    saveData(data)
+    res.status(201).json({ data: version })
+  } catch (err) {
+    console.error('[POST /api/rewrite/:articleId/versions]', err)
+    res.status(500).json({ error: err.message || 'Failed to save version' })
+  }
+})
+
+app.post('/api/rewrite/:articleId/versions/:versionId/restore', (req, res) => {
+  try {
+    const data = loadData()
+    const article = (data.articles || []).find(a => a && a.id === req.params.articleId)
+    if (!article) return res.status(404).json({ error: 'Article not found' })
+    const versions = article.rewriteVersions || []
+    const version = versions.find(v => v && v.id === req.params.versionId)
+    if (!version) return res.status(404).json({ error: 'Version not found' })
+    const rewrite = article.rewrite || { articleId: article.id, passes: initRewritePasses() }
+    rewrite.passes = JSON.parse(JSON.stringify(version.passes))
+    article.rewrite = rewrite
+    saveData(data)
+    res.json({ data: { ...rewrite, articleId: article.id } })
+  } catch (err) {
+    console.error('[POST /api/rewrite/:articleId/versions/:versionId/restore]', err)
+    res.status(500).json({ error: err.message || 'Failed to restore version' })
+  }
+})
+
+app.get('/api/rewrite/:articleId/quality', (req, res) => {
+  try {
+    const data = loadData()
+    const article = (data.articles || []).find(a => a && a.id === req.params.articleId)
+    if (!article) return res.status(404).json({ error: 'Article not found' })
+    const rewrite = article.rewrite
+    const quality = rewrite?.quality || null
+    res.json({ data: quality })
+  } catch (err) {
+    console.error('[GET /api/rewrite/:articleId/quality]', err)
+    res.status(500).json({ error: err.message || 'Failed to get quality' })
+  }
+})
+
+app.post('/api/rewrite/:articleId/suggest-headlines', async (req, res) => {
+  try {
+    const apiKey = getConfig().openaiApiKey
+    if (!apiKey) return res.status(503).json({ error: 'Set OpenAI API key in Settings' })
+    const data = loadData()
+    const article = (data.articles || []).find(a => a && a.id === req.params.articleId)
+    if (!article) return res.status(404).json({ error: 'Article not found' })
+    const content = (article.fullContent || article.description || article.title || '').slice(0, 2000)
+    if (!content) return res.status(400).json({ error: 'No content' })
+    const prompt = `Generate exactly 3 alternative news headlines for this article. Each headline must be under 65 characters. Output one headline per line, no numbering.\n\n${content}`
+    const text = await callOpenAI(apiKey, prompt, 80)
+    const headlines = text.split(/\n/).map(s => s.replace(/^\d+[.)]\s*/, '').trim()).filter(Boolean).slice(0, 3)
+    res.json({ data: { headlines } })
+  } catch (err) {
+    console.error('[POST /api/rewrite/:articleId/suggest-headlines]', err)
+    res.status(500).json({ error: err.message || 'Failed to suggest headlines' })
+  }
+})
+
+app.post('/api/rewrite/:articleId/suggest-keywords', async (req, res) => {
+  try {
+    const data = loadData()
+    const article = (data.articles || []).find(a => a && a.id === req.params.articleId)
+    if (!article) return res.status(404).json({ error: 'Article not found' })
+    const text = (article.fullContent || article.description || article.title || '').trim()
+    if (!text) return res.status(400).json({ error: 'No content' })
+    const nlp = (await import('compromise').catch(() => null))?.default
+    if (!nlp) return res.status(503).json({ error: 'NLP not available' })
+    const doc = nlp(text.slice(0, 15000))
+    const nouns = doc.nouns().out('array')
+    const terms = doc.terms().out('array')
+    const stop = new Set(['the', 'a', 'an', 'and', 'or', 'but', 'is', 'are', 'was', 'were', 'be', 'been', 'have', 'has', 'had', 'to', 'of', 'in', 'for', 'on', 'with', 'at', 'by', 'from', 'as', 'it', 'this', 'that'])
+    const count = {}
+    for (const w of [...nouns, ...terms]) {
+      const t = w.toLowerCase().replace(/[^a-z0-9\s-]/g, '').trim()
+      if (t.length < 2 || stop.has(t)) continue
+      count[t] = (count[t] || 0) + 1
+    }
+    const keywords = Object.entries(count)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 10)
+      .map(([k]) => k)
+    res.json({ data: { keywords } })
+  } catch (err) {
+    console.error('[POST /api/rewrite/:articleId/suggest-keywords]', err)
+    res.status(500).json({ error: err.message || 'Failed to suggest keywords' })
+  }
+})
+
+const batchQueue = []
+let batchProcessing = false
+const BASE_URL = () => `http://localhost:${process.env.PORT || 4500}`
+
+function processBatchQueue() {
+  if (batchProcessing || batchQueue.length === 0) return
+  const next = batchQueue.find(q => q.status === 'pending')
+  if (!next) return
+  batchProcessing = true
+  next.status = 'running'
+  const auth = next.authHeader || ''
+  fetch(`${BASE_URL()}/api/rewrite/${next.articleId}/start?wait=1`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...(auth ? { Authorization: auth } : {}) },
+    body: JSON.stringify(next.opts || {}),
+  })
+    .then(r => r.json())
+    .then(() => {
+      next.status = 'done'
+      next.completedAt = new Date().toISOString()
+    })
+    .catch(err => {
+      next.status = 'failed'
+      next.error = err.message || 'Failed'
+      next.completedAt = new Date().toISOString()
+    })
+    .finally(() => {
+      batchProcessing = false
+      setImmediate(processBatchQueue)
+    })
+}
+
+app.post('/api/rewrite/batch/queue', (req, res) => {
+  try {
+    const { ids, opts } = req.body || {}
+    const idList = Array.isArray(ids) ? ids.filter(Boolean) : []
+    if (idList.length === 0) return res.status(400).json({ error: 'ids array required' })
+    const auth = req.headers?.authorization || ''
+    for (const articleId of idList) {
+      batchQueue.push({
+        id: uuidv4(),
+        articleId,
+        status: 'pending',
+        opts: opts || {},
+        authHeader: auth,
+        createdAt: new Date().toISOString(),
+      })
+    }
+    setImmediate(processBatchQueue)
+    res.json({ data: { queued: idList.length, total: batchQueue.length } })
+  } catch (err) {
+    console.error('[POST /api/rewrite/batch/queue]', err)
+    res.status(500).json({ error: err.message || 'Batch queue failed' })
+  }
+})
+
+app.get('/api/rewrite/batch/status', (req, res) => {
+  try {
+    const pending = batchQueue.filter(q => q.status === 'pending').length
+    const running = batchQueue.filter(q => q.status === 'running').length
+    const done = batchQueue.filter(q => q.status === 'done').length
+    const failed = batchQueue.filter(q => q.status === 'failed').length
+    res.json({
+      data: {
+        queue: batchQueue.slice(-100),
+        total: batchQueue.length,
+        pending,
+        running,
+        done,
+        failed,
+      },
+    })
+  } catch (err) {
+    console.error('[GET /api/rewrite/batch/status]', err)
+    res.status(500).json({ error: err.message || 'Failed to get batch status' })
   }
 })
 
@@ -2547,6 +3127,17 @@ app.use((err, req, res, next) => {
 
 const cronJobs = new Map()
 
+/** Map preset fetch interval to cron expression. */
+function cronFromFetchInterval(interval) {
+  const s = (interval || '').trim().toLowerCase()
+  if (s === '15m') return '*/15 * * * *'
+  if (s === '1h') return '0 * * * *'
+  if (s === '6h') return '0 */6 * * *'
+  if (s === '12h') return '0 */12 * * *'
+  if (s === '24h') return '0 0 * * *'
+  return ''
+}
+
 function refreshCronJobs() {
   for (const task of cronJobs.values()) task.stop()
   cronJobs.clear()
@@ -2554,7 +3145,7 @@ function refreshCronJobs() {
   const base = `http://localhost:${process.env.PORT || 4500}`
   for (const source of data.sources || []) {
     if (!isSourceActiveForCron(source, data)) continue
-    const schedule = (source.cronSchedule || '').trim()
+    const schedule = (source.cronSchedule || '').trim() || cronFromFetchInterval(source.fetchInterval || '')
     if (!schedule) continue
     if (!cron.validate(schedule)) {
       console.warn(`[cron] Invalid schedule for source ${source.name} (${source.id}): ${schedule}`)
