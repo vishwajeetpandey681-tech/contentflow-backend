@@ -2853,7 +2853,7 @@ async function uploadImageFromUrlToWordPress(imageUrl, wpCfg) {
 }
 
 async function publishArticleToWordPress(articleId, opts = {}) {
-  let { status = 'draft', categoryId, authorId, tagIds, featuredMediaId, wordpressSiteId } = opts
+  let { status = 'draft', categoryId, authorId, tagIds, featuredMediaId, wordpressSiteId, customTitle, seoTitle, seoMetaDesc, scheduleDate } = opts
   const data = loadData()
   const article = (data.articles || []).find(a => a && a.id === articleId)
   if (!article) throw new Error('Article not found')
@@ -2885,8 +2885,9 @@ async function publishArticleToWordPress(articleId, opts = {}) {
     ? rewrite.customFooter
     : NEWSPIN_FOOTER
   const contentWithFooter = fullContent.trim() + (footer ? '\n\n' + footer : '')
-  const mobileTitle = rewrite.passes.find(p => p.id === 'char65')?.output || article.title
-  const metaDesc = rewrite.passes.find(p => p.id === 'char120')?.output || ''
+  const mobileTitle = customTitle || rewrite.passes.find(p => p.id === 'char65')?.output || article.title
+  const metaDesc = seoMetaDesc || rewrite.passes.find(p => p.id === 'char120')?.output || ''
+  const seoTitleFinal = seoTitle || mobileTitle
   const focusKw = rewrite.passes.find(p => p.id === 'keywords')?.output || ''
   const shortNews = rewrite.passes.find(p => p.id === 'shortnews')?.output || ''
   const categories = categoryId ? [parseInt(categoryId, 10)] : []
@@ -2897,6 +2898,7 @@ async function publishArticleToWordPress(articleId, opts = {}) {
     metal_post_app_description: shortNews,
     metal_yoast_wpseo_focuskw: focusKw,
     metal_yoast_wpseo_metadesc: metaDesc,
+    metal_yoast_wpseo_title: seoTitleFinal,
     tags_Input: focusKw,
     // Alternate meta keys for themes/ACF that use different names
     post_title_mobile: mobileTitle,
@@ -2906,6 +2908,8 @@ async function publishArticleToWordPress(articleId, opts = {}) {
     _post_title_mobile: mobileTitle,
     _post_short_description_mobile: metaDesc,
     _post_app_description: shortNews,
+    _yoast_wpseo_title: seoTitleFinal,
+    _yoast_wpseo_metadesc: metaDesc,
   }
   for (const f of cfg.wpCustomFields || []) {
     if (f.key) meta[f.key] = f.value
@@ -2922,8 +2926,8 @@ async function publishArticleToWordPress(articleId, opts = {}) {
     meta,
   }
   if (wpStatus === 'future') {
-    const d = new Date()
-    d.setHours(d.getHours() + 1)
+    const d = scheduleDate ? new Date(scheduleDate) : new Date()
+    if (!scheduleDate) d.setHours(d.getHours() + 1)
     body.date = d.toISOString()
   }
 
@@ -2946,16 +2950,48 @@ async function publishArticleToWordPress(articleId, opts = {}) {
     })
     postJson = await postRes.json()
   }
-  if (postJson.code) throw new Error(postJson.message || 'WordPress publish failed')
+  const resolvedSiteId = wordpressSiteId || (cfg.wordpressSites?.[0]?.id) || 'default'
+  const wpSiteLabel = (cfg.wordpressSites || []).find(s => s.id === resolvedSiteId)?.label || resolvedSiteId
+
+  // Record publish attempt in history
+  if (!article.wpPublishHistory) article.wpPublishHistory = []
+  const historyEntry = {
+    id: uuidv4(),
+    siteId: resolvedSiteId,
+    siteLabel: wpSiteLabel,
+    siteUrl: wpUrl,
+    attemptedAt: new Date().toISOString(),
+    status: 'pending',
+    postId: null,
+    postUrl: null,
+    title: mobileTitle,
+    error: null,
+  }
+
+  if (postJson.code) {
+    historyEntry.status = 'failed'
+    historyEntry.error = postJson.message || 'WordPress publish failed'
+    article.wpPublishHistory.unshift(historyEntry)
+    article.wpPublishHistory = article.wpPublishHistory.slice(0, 50)
+    saveData(data)
+    throw new Error(postJson.message || 'WordPress publish failed')
+  }
+
   if (postJson.id) {
-    const siteId = wordpressSiteId || (cfg.wordpressSites?.[0]?.id) || 'default'
     article.wpPublishes = article.wpPublishes || {}
-    article.wpPublishes[siteId] = postJson.id
+    article.wpPublishes[resolvedSiteId] = postJson.id
     article.wpPostId = postJson.id
+    article.wpPostUrl = postJson.link || null
     article.status = 'EXPORTED'
+    historyEntry.status = wpStatus === 'future' ? 'scheduled' : wpStatus === 'publish' ? 'published' : 'draft'
+    historyEntry.postId = postJson.id
+    historyEntry.postUrl = postJson.link || null
+    historyEntry.publishedAt = new Date().toISOString()
+    article.wpPublishHistory.unshift(historyEntry)
+    article.wpPublishHistory = article.wpPublishHistory.slice(0, 50)
     saveData(data)
   }
-  return postJson
+  return { ...postJson, _siteId: resolvedSiteId, _siteLabel: wpSiteLabel }
 }
 
 async function wpFetch(path, cfg) {
@@ -3106,12 +3142,89 @@ app.post('/api/publish/:articleId/upload-source-image', async (req, res) => {
 
 app.post('/api/publish/:articleId/wordpress', async (req, res) => {
   try {
-    const { status = 'draft', categoryId, authorId, tagIds, featuredMediaId, wordpressSiteId } = req.body || {}
-    const result = await publishArticleToWordPress(req.params.articleId, { status, categoryId, authorId, tagIds, featuredMediaId, wordpressSiteId })
+    const { status = 'draft', categoryId, authorId, tagIds, featuredMediaId, wordpressSiteId, customTitle, seoTitle, seoMetaDesc, scheduleDate } = req.body || {}
+    const result = await publishArticleToWordPress(req.params.articleId, { status, categoryId, authorId, tagIds, featuredMediaId, wordpressSiteId, customTitle, seoTitle, seoMetaDesc, scheduleDate })
     res.json({ data: { ...result, success: true } })
   } catch (err) {
     console.error('[POST /api/publish/:articleId/wordpress]', err)
     res.status(500).json({ error: err.message || 'Publish failed' })
+  }
+})
+
+app.get('/api/publish/:articleId/history', (req, res) => {
+  try {
+    const data = loadData()
+    const article = (data.articles || []).find(a => a && a.id === req.params.articleId)
+    if (!article) return res.status(404).json({ error: 'Article not found' })
+    res.json({ data: article.wpPublishHistory || [] })
+  } catch (err) {
+    res.status(500).json({ error: err.message || 'Failed to fetch history' })
+  }
+})
+
+app.post('/api/publish/:articleId/unpublish', async (req, res) => {
+  try {
+    const { wordpressSiteId } = req.body || {}
+    const data = loadData()
+    const article = (data.articles || []).find(a => a && a.id === req.params.articleId)
+    if (!article) return res.status(404).json({ error: 'Article not found' })
+    const cfg = getConfig()
+    const resolvedSiteId = wordpressSiteId || (cfg.wordpressSites?.[0]?.id) || 'default'
+    const wpPostId = (article.wpPublishes?.[resolvedSiteId]) || article.wpPostId
+    if (!wpPostId) return res.status(400).json({ error: 'No WordPress post found to unpublish' })
+    const wpCfg = getWpSiteConfig(resolvedSiteId)
+    const wpUrl = (wpCfg.wordpressUrl || '').trim().replace(/\/$/, '')
+    const headers = wpAuthHeaders(wpCfg.wordpressUser, wpCfg.wordpressPassword)
+    headers['Content-Type'] = 'application/json'
+    const delRes = await fetch(`${wpUrl}/wp-json/wp/v2/posts/${wpPostId}`, {
+      method: 'DELETE',
+      headers,
+    })
+    if (!delRes.ok) {
+      const j = await delRes.json().catch(() => ({}))
+      if (j.code !== 'rest_already_trashed') {
+        throw new Error(j.message || `WordPress returned ${delRes.status}`)
+      }
+    }
+    if (article.wpPublishes) delete article.wpPublishes[resolvedSiteId]
+    if (article.wpPostId === wpPostId) {
+      article.wpPostId = null
+      article.wpPostUrl = null
+    }
+    article.status = 'APPROVED'
+    if (!article.wpPublishHistory) article.wpPublishHistory = []
+    article.wpPublishHistory.unshift({
+      id: uuidv4(), siteId: resolvedSiteId,
+      siteLabel: (cfg.wordpressSites || []).find(s => s.id === resolvedSiteId)?.label || resolvedSiteId,
+      attemptedAt: new Date().toISOString(), status: 'unpublished', postId: wpPostId,
+      postUrl: null, title: article.title, error: null,
+    })
+    saveData(data)
+    res.json({ data: { success: true } })
+  } catch (err) {
+    console.error('[POST /api/publish/:articleId/unpublish]', err)
+    res.status(500).json({ error: err.message || 'Unpublish failed' })
+  }
+})
+
+app.get('/api/publish/:articleId/wp-status', async (req, res) => {
+  try {
+    const { siteId } = req.query
+    const data = loadData()
+    const article = (data.articles || []).find(a => a && a.id === req.params.articleId)
+    if (!article) return res.status(404).json({ error: 'Article not found' })
+    const cfg = getConfig()
+    const resolvedSiteId = siteId || (cfg.wordpressSites?.[0]?.id) || 'default'
+    const wpPostId = (article.wpPublishes?.[resolvedSiteId]) || article.wpPostId
+    if (!wpPostId) return res.json({ data: { published: false } })
+    const wpCfg = getWpSiteConfig(resolvedSiteId)
+    const wpUrl = (wpCfg.wordpressUrl || '').trim().replace(/\/$/, '')
+    const headers = wpAuthHeaders(wpCfg.wordpressUser, wpCfg.wordpressPassword)
+    const postRes = await fetch(`${wpUrl}/wp-json/wp/v2/posts/${wpPostId}?context=edit`, { headers })
+    const post = await postRes.json()
+    res.json({ data: { published: true, postId: wpPostId, status: post.status, link: post.link, title: post.title?.rendered } })
+  } catch (err) {
+    res.status(500).json({ error: err.message || 'Failed to check status' })
   }
 })
 
