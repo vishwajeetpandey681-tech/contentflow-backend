@@ -2003,6 +2003,60 @@ app.post('/api/inbox/:id/fetch', async (req, res) => {
   }
 })
 
+app.post('/api/inbox/:id/extract-image', async (req, res) => {
+  try {
+    const data = loadData()
+    const articles = data.articles || []
+    const idx = articles.findIndex(a => a && a.id === req.params.id)
+    if (idx === -1) return res.status(404).json({ error: 'Article not found' })
+    const article = articles[idx]
+    const articleUrl = article.url
+    if (!articleUrl || !articleUrl.startsWith('http')) {
+      return res.status(400).json({ error: 'Article has no valid URL' })
+    }
+    // Fetch article page HTML and extract og:image or first large img
+    let imageUrl = null
+    try {
+      const pageRes = await fetchWithRetry(articleUrl, { headers: FETCH_HEADERS }, { maxRetries: 2, timeoutMs: 15000 })
+      const html = await pageRes.text()
+      const dom = parseHtmlWithJSDOM(html, articleUrl)
+      const doc = dom.window.document
+      // Priority 1: og:image
+      const ogImg = doc.querySelector('meta[property="og:image"]')?.getAttribute('content')
+        || doc.querySelector('meta[name="og:image"]')?.getAttribute('content')
+        || doc.querySelector('meta[property="twitter:image"]')?.getAttribute('content')
+        || doc.querySelector('meta[name="twitter:image"]')?.getAttribute('content')
+      if (ogImg && ogImg.startsWith('http')) {
+        imageUrl = ogImg
+      } else {
+        // Priority 2: first large img in article body
+        const imgs = Array.from(doc.querySelectorAll('article img, .article-body img, .content img, main img, img'))
+        for (const img of imgs) {
+          const src = img.getAttribute('src') || img.getAttribute('data-src') || img.getAttribute('data-lazy-src') || ''
+          const w = parseInt(img.getAttribute('width') || '0', 10)
+          const h = parseInt(img.getAttribute('height') || '0', 10)
+          if (!src || !src.startsWith('http')) continue
+          if (src.includes('logo') || src.includes('icon') || src.includes('avatar') || src.includes('1x1') || src.includes('pixel')) continue
+          if ((w > 0 && w < 200) || (h > 0 && h < 120)) continue
+          imageUrl = src
+          break
+        }
+      }
+    } catch (fetchErr) {
+      console.warn('[extract-image] fetch failed:', fetchErr.message)
+    }
+    if (!imageUrl) {
+      return res.status(422).json({ error: 'Could not find an image in the article page. The site may block scraping or have no og:image.' })
+    }
+    article.image = imageUrl
+    saveData(data)
+    res.json({ data: { image: imageUrl } })
+  } catch (err) {
+    console.error('[POST /api/inbox/:id/extract-image]', err)
+    res.status(500).json({ error: err.message || 'Failed to extract image' })
+  }
+})
+
 app.post('/api/inbox/:id/rewrite', async (req, res) => {
   try {
     const data = loadData()
