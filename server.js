@@ -23,14 +23,135 @@ import { ProxyAgent, fetch as undiciFetch } from 'undici'
 import { v4 as uuidv4 } from 'uuid'
 import bcrypt from 'bcryptjs'
 import jwt from 'jsonwebtoken'
-import { readFileSync, writeFileSync, existsSync, renameSync, unlinkSync, readdirSync } from 'fs'
+import { readFileSync, writeFileSync, existsSync, renameSync, unlinkSync, readdirSync, mkdirSync } from 'fs'
 import { join, dirname } from 'path'
 import { fileURLToPath } from 'url'
+import { processTrends } from './services/trendsScraper.js'
 
 const JWT_SECRET = process.env.JWT_SECRET || 'contentflow-dev-secret-change-in-production'
 
+/** Invalid/corrupt bcrypt hashes throw — treat as non-match instead of 500. */
+async function bcryptCompareSafe(plain, hash) {
+  if (plain == null || hash == null || typeof hash !== 'string') return false
+  try {
+    return await bcrypt.compare(String(plain), hash)
+  } catch {
+    return false
+  }
+}
+
+/** Role → fine-grained permissions (frontend + future API checks) */
+const ROLE_PERMISSIONS = {
+  super_admin: {
+    studio: ['view', 'scrape', 'rewrite', 'approve', 'publish', 'settings', 'team'],
+    cms: ['view', 'create', 'edit', 'delete', 'publish', 'schedule', 'settings'],
+  },
+  admin: {
+    studio: ['view', 'scrape', 'rewrite', 'approve', 'publish', 'settings'],
+    cms: ['view', 'create', 'edit', 'delete', 'publish', 'schedule'],
+  },
+  editor: {
+    studio: ['view', 'scrape', 'rewrite', 'approve'],
+    cms: ['view', 'create', 'edit'],
+  },
+  publisher: {
+    studio: [],
+    cms: ['view', 'create', 'edit', 'publish', 'schedule'],
+  },
+  writer: {
+    studio: [],
+    cms: ['view', 'create', 'edit'],
+  },
+}
+
+function defaultAccessForRole(role) {
+  if (role === 'super_admin' || role === 'admin') return ['studio', 'cms']
+  if (role === 'editor') return ['studio']
+  if (role === 'publisher' || role === 'writer') return ['cms']
+  return ['studio']
+}
+
+function migrateUserRoles(data) {
+  let changed = false
+  const users = data.users || []
+  for (let i = 0; i < users.length; i++) {
+    const u = users[i]
+    if (!u.role) {
+      u.role = i === 0 ? 'super_admin' : 'editor'
+      changed = true
+    }
+    if (!Array.isArray(u.access) || u.access.length === 0) {
+      u.access = defaultAccessForRole(u.role)
+      changed = true
+    }
+  }
+  return changed
+}
+
+function toPublicUser(u, data) {
+  const users = data.users || []
+  const legacyFirst = users.length > 0 && users[0].id === u.id
+  const role = u.role || 'editor'
+  const access = Array.isArray(u.access) && u.access.length ? u.access : defaultAccessForRole(role)
+  const isAdmin = legacyFirst || role === 'super_admin' || role === 'admin'
+  return { id: u.id, email: u.email, name: u.name, role, access, isAdmin }
+}
+
+function userHasAccess(u, zone) {
+  if (!u) return false
+  const access = Array.isArray(u.access) && u.access.length ? u.access : defaultAccessForRole(u.role || 'editor')
+  return access.includes(zone)
+}
+
+function apiFullPath(req) {
+  return ((req.baseUrl || '') + (req.path || '')).replace(/\/$/, '') || ''
+}
+
+function isAnonymousWebsiteApiPath(method, fullPath) {
+  const p = fullPath.replace(/\/$/, '')
+  if (method === 'GET' && p === '/api/website/articles') return true
+  if (method === 'GET' && /^\/api\/website\/articles\/(search|trending|breaking)$/.test(p)) return true
+  if (method === 'POST' && /^\/api\/website\/articles\/[^/]+\/view$/.test(p)) return true
+  if (method === 'GET') {
+    const m = p.match(/^\/api\/website\/articles\/([^/]+)$/)
+    if (m && !['search', 'trending', 'breaking'].includes(m[1])) return true
+  }
+  return false
+}
+
+/** Cron runner calls trigger via localhost fetch without a user JWT — authenticate with shared secret. */
+function isInternalSourceTriggerRequest(req) {
+  if (req.method !== 'POST') return false
+  const p = apiFullPath(req).replace(/\/$/, '')
+  if (!/^\/api\/sources\/[^/]+\/trigger$/.test(p)) return false
+  const expected = process.env.INTERNAL_TRIGGER_KEY || 'contentflow-internal-cron-dev'
+  const got = req.headers['x-internal-trigger-key']
+  return typeof got === 'string' && got.length > 0 && got === expected
+}
+
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const DATA_FILE = join(__dirname, 'data.json')
+const UPLOADS_DIR = join(__dirname, 'uploads')
+const API_BASE_URL = () => process.env.API_BASE_URL || `http://localhost:${process.env.PORT || 4500}`
+
+/** Fetch image from URL and save to uploads folder for adtech website. Returns new URL or null. */
+async function fetchAndSaveImageForWebsite(imageUrl) {
+  if (!imageUrl || typeof imageUrl !== 'string' || !imageUrl.startsWith('http')) return null
+  try {
+    const res = await fetchWithRetry(imageUrl, { headers: FETCH_HEADERS }, { maxRetries: 2, timeoutMs: 15000 })
+    if (!res.ok) return null
+    const contentType = res.headers.get('content-type') || 'image/jpeg'
+    const buf = Buffer.from(await res.arrayBuffer())
+    const ext = contentType.includes('png') ? 'png' : contentType.includes('webp') ? 'webp' : 'jpg'
+    const filename = `article-${Date.now()}-${uuidv4().slice(0, 8)}.${ext}`
+    if (!existsSync(UPLOADS_DIR)) mkdirSync(UPLOADS_DIR, { recursive: true })
+    const filepath = join(UPLOADS_DIR, filename)
+    writeFileSync(filepath, buf)
+    return `${API_BASE_URL()}/uploads/${filename}`
+  } catch {
+    return null
+  }
+}
 
 function extractArticleUrl(item) {
   const link = item.link ?? item.guid
@@ -75,6 +196,18 @@ function headlineSimilarity(a, b) {
   return union === 0 ? 1 : intersection / union
 }
 
+function resolveMediaUrl(href, baseUrl) {
+  if (!href || typeof href !== 'string') return null
+  const t = href.trim()
+  if (t.startsWith('http')) return t
+  try {
+    return new URL(t, baseUrl).href
+  } catch {
+    return null
+  }
+}
+
+/** Fetch article HTML once: Readability text + og/twitter image for inbox thumbnails. */
 async function fetchFullArticle(url) {
   const u = typeof url === 'string' ? url.trim() : null
   if (!u || !u.startsWith('http')) {
@@ -86,9 +219,18 @@ async function fetchFullArticle(url) {
   if (!res.ok) throw new Error(`Failed to fetch: ${res.status}`)
   const html = await res.text()
   const dom = parseHtmlWithJSDOM(html, u)
-  const reader = new Readability(dom.window.document)
+  const doc = dom.window.document
+  const ogRaw =
+    doc.querySelector('meta[property="og:image"]')?.getAttribute('content') ||
+    doc.querySelector('meta[property="twitter:image"]')?.getAttribute('content') ||
+    doc.querySelector('meta[name="twitter:image"]')?.getAttribute('content') ||
+    doc.querySelector('meta[name="og:image"]')?.getAttribute('content') ||
+    ''
+  const imageUrl = resolveMediaUrl(ogRaw, u)
+  const reader = new Readability(doc)
   const article = reader.parse()
-  return article ? article.textContent || article.content : null
+  const content = article ? article.textContent || article.content : null
+  return { content, imageUrl: imageUrl || null }
 }
 
 const parser = new Parser({
@@ -261,7 +403,15 @@ async function scrapeHtmlListing(listingUrl, config = {}) {
 }
 
 function loadData() {
-  const empty = () => ({ sources: [], articles: [], settings: {}, users: [], scrapeLogs: [], invites: [], userSourcePrefs: {} })
+  const empty = () => ({
+    sources: [], articles: [], settings: {}, users: [], scrapeLogs: [], invites: [], userSourcePrefs: {},
+    websiteArticles: [], websiteDrafts: [],
+    websiteSettings: {
+      siteName: 'CSR Journal', siteUrl: 'https://adtech365.com', description: "India's leading bilingual news portal",
+      logo: '', favicon: '', categories: ['politics', 'business', 'sports', 'technology', 'entertainment', 'world'],
+      defaultLanguage: 'english',
+    },
+  })
   const parse = (raw) => {
     const data = JSON.parse(raw)
     return {
@@ -272,6 +422,12 @@ function loadData() {
       scrapeLogs: Array.isArray(data.scrapeLogs) ? data.scrapeLogs : [],
       invites: Array.isArray(data.invites) ? data.invites : [],
       userSourcePrefs: data.userSourcePrefs && typeof data.userSourcePrefs === 'object' ? data.userSourcePrefs : {},
+      websiteArticles: Array.isArray(data.websiteArticles) ? data.websiteArticles : [],
+      websiteDrafts: Array.isArray(data.websiteDrafts) ? data.websiteDrafts : [],
+      websiteSettings: data.websiteSettings && typeof data.websiteSettings === 'object'
+        ? { ...empty().websiteSettings, ...data.websiteSettings }
+        : empty().websiteSettings,
+      trends: data.trends && typeof data.trends === 'object' ? data.trends : { lastFetched: null, english: [], hindi: [], realtime: [], all: [] },
     }
   }
   if (!existsSync(DATA_FILE)) return empty()
@@ -302,6 +458,41 @@ function runMigrations(data) {
       changed = true
     }
   }
+  for (const a of data.articles || []) {
+    if (a && !a.approvalStatus) {
+      ensureArticleApprovalFields(a)
+      changed = true
+    }
+  }
+  if (!Array.isArray(data.websiteArticles)) {
+    data.websiteArticles = []
+    changed = true
+  }
+  if (!Array.isArray(data.websiteDrafts)) {
+    data.websiteDrafts = []
+    changed = true
+  }
+  if (!data.websiteSettings || typeof data.websiteSettings !== 'object') {
+    data.websiteSettings = {
+      siteName: 'CSR Journal', siteUrl: 'https://adtech365.com', description: "India's leading bilingual news portal",
+      logo: '', favicon: '', categories: ['politics', 'business', 'sports', 'technology', 'entertainment', 'world'],
+      defaultLanguage: 'english',
+    }
+    changed = true
+  }
+  if (!data.trends || typeof data.trends !== 'object') {
+    data.trends = { lastFetched: null, english: [], hindi: [], realtime: [], all: [] }
+    changed = true
+  }
+  if (!data.settings?.trends) {
+    if (!data.settings) data.settings = {}
+    data.settings.trends = {
+      enabled: true, fetchInterval: 15, autoAddToInbox: false, autoRewrite: false, autoPublish: false,
+      minTrafficScore: 10000, categories: ['all'], languages: ['english', 'hindi'], geo: 'IN',
+    }
+    changed = true
+  }
+  if (migrateUserRoles(data)) changed = true
   return changed
 }
 
@@ -314,6 +505,10 @@ function saveData(data) {
     scrapeLogs: data.scrapeLogs || [],
     invites: data.invites || [],
     userSourcePrefs: data.userSourcePrefs || {},
+    websiteArticles: data.websiteArticles || [],
+    websiteDrafts: data.websiteDrafts || [],
+    websiteSettings: data.websiteSettings || {},
+    trends: data.trends || { lastFetched: null, english: [], hindi: [], realtime: [], all: [] },
   }
   const tmp = DATA_FILE + '.tmp.' + Date.now()
   try {
@@ -333,6 +528,56 @@ const DEFAULT_WP_FIELD_MAP = [
   { passId: 'keywords', label: 'Focus kw', wpField: 'metal_yoast_wpseo_focuskw + tags_Input' },
 ]
 
+/** Multiple keys in env: use OLLAMA_API_KEYS or OLLAMA_API_KEY with ||| between keys (keys must not contain |||). */
+function parseEnvOllamaKeys() {
+  const multi = process.env.OLLAMA_API_KEYS
+  if (multi != null && String(multi).trim()) {
+    return String(multi)
+      .split('|||')
+      .map(k => k.trim())
+      .filter(Boolean)
+  }
+  const single = process.env.OLLAMA_API_KEY
+  if (single != null && String(single).trim()) {
+    const str = String(single).trim()
+    if (str.includes('|||')) return str.split('|||').map(k => k.trim()).filter(Boolean)
+    return [str]
+  }
+  return null
+}
+
+function ollamaKeysFromEnv() {
+  const p = parseEnvOllamaKeys()
+  return !!(p && p.length)
+}
+
+function resolveOllamaApiKeysFromSettings(s) {
+  if (Array.isArray(s.ollamaApiKeys) && s.ollamaApiKeys.length) {
+    return s.ollamaApiKeys.map(k => String(k).trim()).filter(Boolean)
+  }
+  if (s.ollamaApiKey && String(s.ollamaApiKey).trim()) {
+    return [String(s.ollamaApiKey).trim()]
+  }
+  return []
+}
+
+/** Env keys override saved settings when present. */
+function resolveOllamaApiKeys(s) {
+  const envKeys = parseEnvOllamaKeys()
+  if (envKeys && envKeys.length) return envKeys
+  return resolveOllamaApiKeysFromSettings(s)
+}
+
+let _ollamaKeyRoundRobin = 0
+
+function nextOllamaApiKey(cfg) {
+  const keys = Array.isArray(cfg.ollamaApiKeys) ? cfg.ollamaApiKeys : []
+  if (!keys.length) return ''
+  const i = _ollamaKeyRoundRobin % keys.length
+  _ollamaKeyRoundRobin++
+  return keys[i]
+}
+
 function getConfig() {
   const data = loadData()
   const s = data.settings || {}
@@ -342,9 +587,22 @@ function getConfig() {
       ? [{ id: 'default', label: 'Default', url: s.wordpressUrl || '', user: s.wordpressUser || '', password: s.wordpressPassword || '' }]
       : []
   const first = sites[0]
+  const ollamaFromEnv = process.env.OLLAMA_BASE_URL
+  const ollamaBaseUrl =
+    ollamaFromEnv !== undefined && ollamaFromEnv !== null
+      ? String(ollamaFromEnv).trim() || 'http://127.0.0.1:11434'
+      : (s.ollamaBaseUrl && String(s.ollamaBaseUrl).trim() ? String(s.ollamaBaseUrl).trim() : 'http://127.0.0.1:11434')
+  const ollamaApiKeysResolved = resolveOllamaApiKeys(s)
   return {
     openaiApiKey: process.env.OPENAI_API_KEY || s.openaiApiKey || '',
     aiModel: s.aiModel || 'gpt-4o-mini',
+    /** `ollama_first` (default): Ollama then OpenAI fallback. `openai_only`: ChatGPT only. */
+    rewriteProvider: s.rewriteProvider === 'openai_only' ? 'openai_only' : 'ollama_first',
+    ollamaBaseUrl,
+    ollamaModel: process.env.OLLAMA_MODEL || s.ollamaModel || 'llama3.2',
+    /** Ollama Cloud keys; env overrides saved settings. Rotated round-robin per request. */
+    ollamaApiKeys: ollamaApiKeysResolved,
+    ollamaKeysFromEnv: ollamaKeysFromEnv(),
     wordpressSites: sites,
     wordpressUrl: first?.url || process.env.WORDPRESS_URL || s.wordpressUrl || '',
     wordpressUser: first?.user || process.env.WORDPRESS_USER || s.wordpressUser || '',
@@ -362,6 +620,16 @@ function getConfig() {
     timezone: s.timezone ? String(s.timezone).trim() || 'UTC' : 'UTC',
     logRetentionHours: Math.min(720, Math.max(24, parseInt(s.logRetentionHours, 10) || 72)),
     residentialProxyUrl: process.env.RESIDENTIAL_PROXY_URL || (s.residentialProxyUrl === '__none__' ? '__none__' : (s.residentialProxyUrl ? String(s.residentialProxyUrl).trim() || null : null)),
+    googleAnalyticsMeasurementId:
+      (process.env.GOOGLE_ANALYTICS_MEASUREMENT_ID && String(process.env.GOOGLE_ANALYTICS_MEASUREMENT_ID).trim()) ||
+      (s.googleAnalyticsMeasurementId ? String(s.googleAnalyticsMeasurementId).trim() : '') ||
+      '',
+    googleSearchConsoleVerification: s.googleSearchConsoleVerification ? String(s.googleSearchConsoleVerification).trim() : '',
+    googleAdsensePublisherId:
+      (process.env.GOOGLE_ADSENSE_PUBLISHER_ID && String(process.env.GOOGLE_ADSENSE_PUBLISHER_ID).trim()) ||
+      (s.googleAdsensePublisherId ? String(s.googleAdsensePublisherId).trim() : '') ||
+      '',
+    taboolaPublisherId: s.taboolaPublisherId ? String(s.taboolaPublisherId).trim() : '',
   }
 }
 
@@ -372,6 +640,91 @@ function getWpSiteConfig(siteId) {
     if (site) return { wordpressUrl: site.url, wordpressUser: site.user, wordpressPassword: site.password }
   }
   return { wordpressUrl: cfg.wordpressUrl, wordpressUser: cfg.wordpressUser, wordpressPassword: cfg.wordpressPassword }
+}
+
+/** Auto-approve config from settings */
+function getAutoApproveConfig() {
+  const data = loadData()
+  const s = data.settings?.autoApprove || {}
+  const trustedDefaults = ['TOI', 'NDTV', 'Hindu', 'ANI', 'PTI', 'HT', 'ET', 'BBC', 'Reuters', 'Moneycontrol']
+  const blockedDefaults = ['death', 'murder', 'riot', 'violence', 'rape', 'bomb', 'terror', 'blast', 'attack']
+  return {
+    enabled: !!s.enabled,
+    threshold: Math.min(100, Math.max(0, parseInt(s.threshold, 10) || 80)),
+    trustedSources: Array.isArray(s.trustedSources) && s.trustedSources.length > 0 ? s.trustedSources : trustedDefaults,
+    blockedKeywords: Array.isArray(s.blockedKeywords) && s.blockedKeywords.length > 0 ? s.blockedKeywords : blockedDefaults,
+    publishDelay: parseInt(s.publishDelay, 10) || 0,
+    notifyOnReject: !!s.notifyOnReject,
+  }
+}
+
+/** Calculate auto-approve score for an article. Uses rewrite.passes structure. */
+function calculateAutoApproveScore(article, data) {
+  let score = 0
+  const reasons = []
+  const cfg = getAutoApproveConfig()
+  const threshold = data?.settings?.autoApprove?.threshold ?? cfg.threshold
+
+  const rewrite = article.rewrite || {}
+  const passes = rewrite.passes || []
+  const fullPass = passes.find(p => p.id === 'full')
+  const fullContent = fullPass?.output || ''
+  const char65Pass = passes.find(p => p.id === 'char65')
+  const keywordsPass = passes.find(p => p.id === 'keywords')
+  const keywordsStr = keywordsPass?.output || ''
+  const keywordCount = keywordsStr ? keywordsStr.split(/[,\s]+/).filter(Boolean).length : 0
+
+  const wordCount = fullContent ? fullContent.replace(/<[^>]+>/g, ' ').split(/\s+/).filter(Boolean).length : 0
+  if (wordCount >= 300) {
+    score += 25
+    reasons.push('Good length')
+  } else if (wordCount >= 150) {
+    score += 15
+    reasons.push('Acceptable length')
+  } else {
+    reasons.push('Too short — needs rewrite')
+  }
+
+  if (char65Pass?.output && char65Pass.output.length > 10) {
+    score += 20
+    reasons.push('Has SEO title')
+  }
+  if (keywordCount >= 3) {
+    score += 15
+    reasons.push('Has keywords')
+  }
+
+  const sources = data?.sources || []
+  const source = article.sourceId ? sources.find(s => s && s.id === article.sourceId) : null
+  const sourceName = (source?.name || article.source?.name || '').toUpperCase()
+  const trustedSources = cfg.trustedSources.map(t => t.toUpperCase())
+  if (trustedSources.some(t => sourceName.includes(t))) {
+    score += 20
+    reasons.push('Trusted source')
+  }
+
+  const blockedKeywords = cfg.blockedKeywords.map(w => w.toLowerCase())
+  const fullLower = fullContent.toLowerCase()
+  const hasSensitive = blockedKeywords.some(w => fullLower.includes(w))
+  if (!hasSensitive) {
+    score += 20
+    reasons.push('No sensitive content')
+  } else {
+    reasons.push('Contains sensitive content — human review needed')
+  }
+
+  const autoApprove = score >= threshold && cfg.enabled
+  return { score, reasons, autoApprove }
+}
+
+/** Ensure article has approval fields (migration) */
+function ensureArticleApprovalFields(article) {
+  if (!article.approvalStatus) article.approvalStatus = 'pending'
+  if (article.approvalScore === undefined) article.approvalScore = 0
+  if (!Array.isArray(article.approvalReasons)) article.approvalReasons = []
+  if (!article.approvedBy) article.approvedBy = null
+  if (!article.approvedAt) article.approvedAt = null
+  if (!article.rejectedReason) article.rejectedReason = null
 }
 
 /** Returns headers for WordPress REST API calls. Use for all wp-json requests. */
@@ -388,6 +741,8 @@ function wpAuthHeaders(username, password) {
 const app = express()
 app.use(cors({ origin: true }))
 app.use(express.json())
+if (!existsSync(UPLOADS_DIR)) mkdirSync(UPLOADS_DIR, { recursive: true })
+app.use('/uploads', express.static(UPLOADS_DIR))
 
 // Strip trailing slashes from /api paths (Next.js trailingSlash:true redirects /api/x -> /api/x/)
 app.use((req, res, next) => {
@@ -405,12 +760,32 @@ app.get('/api/health', (req, res) => {
   res.json({ ok: true, status: 'running' })
 })
 
+/** Turn ECONNREFUSED on localhost into actionable copy for the status UI. */
+function enhanceOllamaStatusErrorMessage(raw, cfg) {
+  try {
+    const base = raw || 'Unreachable'
+    if (!cfg || typeof cfg !== 'object') return base.length > 300 ? base.slice(0, 297) + '…' : base
+    const url = (normalizeOllamaBaseUrl(cfg.ollamaBaseUrl || '') || '').toLowerCase()
+    const looksLocal = url.includes('127.0.0.1') || url.includes('localhost')
+    if (looksLocal && /ECONNREFUSED/i.test(base)) {
+      const hint =
+        ' — Start Ollama on this machine (ollama serve) or set Base URL to https://ollama.com and add an API key in Settings → AI.'
+      const out = base + hint
+      return out.length > 360 ? out.slice(0, 357) + '…' : out
+    }
+    return base.length > 300 ? base.slice(0, 297) + '…' : base
+  } catch {
+    return typeof raw === 'string' ? raw : 'Ollama status error'
+  }
+}
+
 /** Detailed status for frontend — what's working, what's down. Public, no auth. */
-app.get('/api/status', (req, res) => {
+app.get('/api/status', async (req, res) => {
   try {
     const services = {
       api: { ok: true, message: 'Running' },
       data: { ok: false, message: 'Unknown' },
+      ollama: { ok: false, configured: false, message: 'Not checked' },
       openai: { ok: false, configured: false, message: 'Not configured' },
       wordpress: { ok: false, configured: false, message: 'Not configured' },
     }
@@ -426,7 +801,33 @@ app.get('/api/status', (req, res) => {
       services.openai = {
         ok: hasOpenAi,
         configured: hasOpenAi,
-        message: hasOpenAi ? 'Configured' : 'Set API key in Settings',
+        message: hasOpenAi ? 'API key set (ChatGPT fallback)' : 'Optional — used when Ollama fails',
+      }
+      const ollamaUrl = normalizeOllamaBaseUrl(cfg.ollamaBaseUrl || 'http://127.0.0.1:11434')
+      const ollamaWanted = cfg.rewriteProvider !== 'openai_only'
+      services.ollama = {
+        ok: false,
+        configured: ollamaWanted && !!ollamaUrl,
+        message: ollamaWanted ? `Default: ${cfg.ollamaModel || 'llama3.2'} @ ${ollamaUrl || '—'}` : 'Skipped (OpenAI-only mode)',
+      }
+      if (ollamaWanted && ollamaUrl) {
+        try {
+          const ctrl = typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined
+          const r = await fetch(`${ollamaUrl}/api/tags`, {
+            ...(ctrl ? { signal: ctrl } : {}),
+            headers: ollamaRequestHeaders(cfg),
+          })
+          services.ollama.ok = r.ok
+          services.ollama.message = r.ok ? `Reachable — ${cfg.ollamaModel || 'llama3.2'}` : `HTTP ${r.status}`
+        } catch (e) {
+          services.ollama.ok = false
+          try {
+            const raw = formatNodeFetchError(e) || 'Unreachable (start: ollama serve)'
+            services.ollama.message = enhanceOllamaStatusErrorMessage(raw, cfg)
+          } catch {
+            services.ollama.message = (e && e.message) || 'Ollama check failed'
+          }
+        }
       }
       const wpSites = cfg.wordpressSites || []
       const hasWp = wpSites.some(s => s?.url && s?.user && s?.password)
@@ -484,11 +885,16 @@ app.post('/api/auth/register', async (req, res) => {
     }
 
     const passwordHash = await bcrypt.hash(passwordStr, 10)
+    const isFirstUser = users.length === 0
+    const role = isFirstUser ? 'super_admin' : 'editor'
+    const access = defaultAccessForRole(role)
     const user = {
       id: uuidv4(),
       email: emailStr,
       name: nameStr,
       passwordHash,
+      role,
+      access,
       createdAt: new Date().toISOString(),
     }
     users.push(user)
@@ -500,10 +906,9 @@ app.post('/api/auth/register', async (req, res) => {
     saveData(data)
 
     const token = jwt.sign({ userId: user.id }, JWT_SECRET, { expiresIn: '7d' })
-    const isAdmin = users.length > 0 && users[0].id === user.id
     res.json({
       data: {
-        user: { id: user.id, email: user.email, name: user.name, isAdmin },
+        user: toPublicUser(user, data),
         token,
       },
     })
@@ -548,18 +953,21 @@ app.post('/api/auth/login', async (req, res) => {
       return res.status(401).json({ error: 'Invalid email or password' })
     }
 
-    const match = await bcrypt.compare(passwordStr, user.passwordHash)
+    const match = await bcryptCompareSafe(passwordStr, user.passwordHash)
     if (!match) {
       return res.status(401).json({ error: 'Invalid email or password' })
     }
 
+    if (!userHasAccess(user, 'studio')) {
+      return res.status(403).json({ error: 'No access to CSR Studio. Use CMS login if you are a publisher.' })
+    }
+
     const token = jwt.sign({ userId: user.id }, JWT_SECRET, { expiresIn: '7d' })
-    const users = data.users || []
-    const isAdmin = users.length > 0 && users[0].id === user.id
     res.json({
       data: {
-        user: { id: user.id, email: user.email, name: user.name, isAdmin },
+        user: toPublicUser(user, data),
         token,
+        redirect: '/scraper/inbox',
       },
     })
   } catch (err) {
@@ -568,16 +976,117 @@ app.post('/api/auth/login', async (req, res) => {
   }
 })
 
+app.post('/api/auth/studio/login', async (req, res) => {
+  try {
+    const { email, password } = req.body || {}
+    const emailStr = (email || '').trim().toLowerCase()
+    const passwordStr = String(password || '')
+    if (!emailStr || !passwordStr) {
+      return res.status(400).json({ error: 'Email and password are required' })
+    }
+    const data = loadData()
+    const user = (data.users || []).find(u => (u.email || '').toLowerCase() === emailStr)
+    if (!user || !user.passwordHash) {
+      return res.status(401).json({ error: 'Invalid email or password' })
+    }
+    const match = await bcryptCompareSafe(passwordStr, user.passwordHash)
+    if (!match) return res.status(401).json({ error: 'Invalid email or password' })
+    if (!userHasAccess(user, 'studio')) {
+      return res.status(403).json({ error: 'No access to CSR Studio' })
+    }
+    const token = jwt.sign({ userId: user.id }, JWT_SECRET, { expiresIn: '7d' })
+    res.json({
+      data: {
+        user: toPublicUser(user, data),
+        token,
+        redirect: '/scraper/inbox',
+      },
+    })
+  } catch (err) {
+    console.error('[POST /api/auth/studio/login]', err)
+    res.status(500).json({ error: err.message || 'Login failed' })
+  }
+})
+
+app.post('/api/auth/cms/login', async (req, res) => {
+  try {
+    const { email, password } = req.body || {}
+    const emailStr = (email || '').trim().toLowerCase()
+    const passwordStr = String(password || '')
+    if (!emailStr || !passwordStr) {
+      return res.status(400).json({ error: 'Email and password are required' })
+    }
+    const data = loadData()
+    const user = (data.users || []).find(u => (u.email || '').toLowerCase() === emailStr)
+    if (!user || !user.passwordHash) {
+      return res.status(401).json({ error: 'Invalid email or password' })
+    }
+    const match = await bcryptCompareSafe(passwordStr, user.passwordHash)
+    if (!match) return res.status(401).json({ error: 'Invalid email or password' })
+    if (!userHasAccess(user, 'cms')) {
+      return res.status(403).json({ error: 'No access to CMS' })
+    }
+    const token = jwt.sign({ userId: user.id }, JWT_SECRET, { expiresIn: '7d' })
+    res.json({
+      data: {
+        user: toPublicUser(user, data),
+        token,
+        redirect: '/cms',
+      },
+    })
+  } catch (err) {
+    console.error('[POST /api/auth/cms/login]', err)
+    res.status(500).json({ error: err.message || 'Login failed' })
+  }
+})
+
+app.post('/api/auth/logout', (_req, res) => {
+  res.json({ data: { ok: true } })
+})
+
+app.post('/api/auth/refresh', (req, res) => {
+  try {
+    const authHeader = req.headers.authorization
+    const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : null
+    if (!token) return res.status(401).json({ error: 'No token' })
+    let payload
+    try {
+      payload = jwt.verify(token, JWT_SECRET)
+    } catch {
+      return res.status(401).json({ error: 'Invalid or expired token' })
+    }
+    const data = loadData()
+    const user = (data.users || []).find(u => u.id === payload.userId)
+    if (!user) return res.status(401).json({ error: 'User not found' })
+    const nextToken = jwt.sign({ userId: user.id }, JWT_SECRET, { expiresIn: '7d' })
+    res.json({ data: { token: nextToken, user: toPublicUser(user, data) } })
+  } catch (err) {
+    console.error('[POST /api/auth/refresh]', err)
+    res.status(500).json({ error: err.message || 'Refresh failed' })
+  }
+})
+
 // ============ AUTH MIDDLEWARE ============
 
-const PUBLIC_PATHS = ['/api', '/api/health', '/api/status', '/api/auth/login', '/api/auth/register', '/api/auth/invite']
+function extractBearer(req) {
+  const authHeader = req.headers.authorization
+  return authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : null
+}
 
 function authMiddleware(req, res, next) {
-  if (PUBLIC_PATHS.some(p => req.path === p || req.path.startsWith(p + '/'))) {
+  const p = apiFullPath(req)
+
+  if (req.method === 'GET' && (p === '/api' || p === '/api/health' || p === '/api/status')) {
     return next()
   }
-  const authHeader = req.headers.authorization
-  const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : null
+  if (isAnonymousWebsiteApiPath(req.method, p)) {
+    return next()
+  }
+  if (isInternalSourceTriggerRequest(req)) {
+    return next()
+  }
+
+  const token = extractBearer(req)
   if (!token) {
     return res.status(401).json({ error: 'Authentication required' })
   }
@@ -590,18 +1099,105 @@ function authMiddleware(req, res, next) {
   }
 }
 
+function accessScopeMiddleware(req, res, next) {
+  const p = apiFullPath(req)
+  if (req.method === 'GET' && (p === '/api' || p === '/api/health' || p === '/api/status')) {
+    return next()
+  }
+  if (isAnonymousWebsiteApiPath(req.method, p)) {
+    return next()
+  }
+  if (isInternalSourceTriggerRequest(req)) {
+    return next()
+  }
+
+  const data = loadData()
+  const user = (data.users || []).find(u => u.id === req.userId)
+  if (!user) {
+    return res.status(401).json({ error: 'User not found' })
+  }
+
+  const shared =
+    p === '/api/auth/me' ||
+    (req.method === 'PATCH' && p === '/api/auth/me') ||
+    (req.method === 'PUT' && p === '/api/auth/password')
+  if (shared) return next()
+
+  if (p.startsWith('/api/website/cms')) {
+    if (!userHasAccess(user, 'cms')) {
+      return res.status(403).json({ error: 'CMS access required' })
+    }
+    return next()
+  }
+
+  if (!userHasAccess(user, 'studio')) {
+    return res.status(403).json({ error: 'Studio access required' })
+  }
+  next()
+}
+
 app.use('/api', authMiddleware)
+app.use('/api', accessScopeMiddleware)
 
 // ============ TEAM ============
 
 app.get('/api/team/users', (req, res) => {
   try {
     const data = loadData()
-    const users = (data.users || []).map(u => ({ id: u.id, email: u.email, name: u.name }))
+    const users = (data.users || []).map(u => toPublicUser(u, data))
     res.json({ data: { users } })
   } catch (err) {
     console.error('[GET /api/team/users]', err)
     res.status(500).json({ error: err.message || 'Failed to list users' })
+  }
+})
+
+app.put('/api/team/users/:id', (req, res) => {
+  try {
+    const data = loadData()
+    const me = (data.users || []).find(u => u.id === req.userId)
+    if (!me || me.role !== 'super_admin') {
+      return res.status(403).json({ error: 'Only super_admin can update team members' })
+    }
+    const id = (req.params.id || '').trim()
+    const user = (data.users || []).find(u => u.id === id)
+    if (!user) return res.status(404).json({ error: 'User not found' })
+    const { name, role, access } = req.body || {}
+    if (typeof name === 'string' && name.trim()) user.name = name.trim()
+    if (role && typeof role === 'string' && ROLE_PERMISSIONS[role]) {
+      user.role = role
+    }
+    if (Array.isArray(access) && access.length > 0) {
+      user.access = access.filter(a => a === 'studio' || a === 'cms')
+    }
+    if (Array.isArray(access) && access.length === 0) {
+      user.access = defaultAccessForRole(user.role || 'editor')
+    }
+    saveData(data)
+    res.json({ data: { user: toPublicUser(user, data) } })
+  } catch (err) {
+    console.error('[PUT /api/team/users/:id]', err)
+    res.status(500).json({ error: err.message || 'Failed to update user' })
+  }
+})
+
+app.delete('/api/team/users/:id', (req, res) => {
+  try {
+    const data = loadData()
+    const me = (data.users || []).find(u => u.id === req.userId)
+    if (!me || me.role !== 'super_admin') {
+      return res.status(403).json({ error: 'Only super_admin can remove team members' })
+    }
+    const id = (req.params.id || '').trim()
+    if (id === req.userId) return res.status(400).json({ error: 'Cannot delete yourself' })
+    const idx = (data.users || []).findIndex(u => u.id === id)
+    if (idx < 0) return res.status(404).json({ error: 'User not found' })
+    data.users.splice(idx, 1)
+    saveData(data)
+    res.json({ data: { ok: true } })
+  } catch (err) {
+    console.error('[DELETE /api/team/users/:id]', err)
+    res.status(500).json({ error: err.message || 'Failed to delete user' })
   }
 })
 
@@ -685,10 +1281,8 @@ app.get('/api/auth/me', (req, res) => {
     if (!user) {
       return res.status(404).json({ error: 'User not found' })
     }
-    const users = data.users || []
-    const isAdmin = users.length > 0 && users[0].id === user.id
     res.json({
-      data: { user: { id: user.id, email: user.email, name: user.name, isAdmin } },
+      data: { user: toPublicUser(user, data) },
     })
   } catch (err) {
     console.error('[GET /api/auth/me]', err)
@@ -708,7 +1302,7 @@ app.patch('/api/auth/me', async (req, res) => {
     if (nameStr) user.name = nameStr
     saveData(data)
     res.json({
-      data: { user: { id: user.id, email: user.email, name: user.name } },
+      data: { user: toPublicUser(user, data) },
     })
   } catch (err) {
     console.error('[PATCH /api/auth/me]', err)
@@ -732,7 +1326,7 @@ app.put('/api/auth/password', async (req, res) => {
     if (!user || !user.passwordHash) {
       return res.status(404).json({ error: 'User not found' })
     }
-    const match = await bcrypt.compare(currentStr, user.passwordHash)
+    const match = await bcryptCompareSafe(currentStr, user.passwordHash)
     if (!match) {
       return res.status(401).json({ error: 'Current password is incorrect' })
     }
@@ -766,6 +1360,19 @@ app.get('/api/settings', (req, res) => {
       data: {
         openai: { configured: !!cfg.openaiApiKey, keyMask: maskKey(cfg.openaiApiKey) },
         aiModel: cfg.aiModel,
+        rewriteProvider: cfg.rewriteProvider || 'ollama_first',
+        ollamaBaseUrl: cfg.ollamaBaseUrl || 'http://127.0.0.1:11434',
+        ollamaModel: cfg.ollamaModel || 'llama3.2',
+        ollama: (() => {
+          const keys = Array.isArray(cfg.ollamaApiKeys) ? cfg.ollamaApiKeys : []
+          return {
+            configured: keys.length > 0,
+            keyMask: keys[0] ? maskKey(String(keys[0])) : '',
+            keyMasks: keys.map(k => maskKey(String(k))),
+            keyCount: keys.length,
+            keysFromEnv: !!cfg.ollamaKeysFromEnv,
+          }
+        })(),
         wordpress: { url: cfg.wordpressUrl, configured: !!(cfg.wordpressUser && cfg.wordpressPassword) },
         wordpressSites: sites,
         wpCustomFields: cfg.wpCustomFields || [],
@@ -783,6 +1390,12 @@ app.get('/api/settings', (req, res) => {
         residentialProxyUrl: cfg.residentialProxyUrl && cfg.residentialProxyUrl !== '__none__' ? '••••' + (cfg.residentialProxyUrl.slice(-4) || '') : null,
         residentialProxyConfigured: !!cfg.residentialProxyUrl && cfg.residentialProxyUrl !== '__none__',
         residentialProxyDisabled: cfg.residentialProxyUrl === '__none__',
+        googleAnalyticsMeasurementId: cfg.googleAnalyticsMeasurementId || '',
+        googleSearchConsoleVerification: cfg.googleSearchConsoleVerification || '',
+        googleAdsensePublisherId: cfg.googleAdsensePublisherId || '',
+        taboolaPublisherId: cfg.taboolaPublisherId || '',
+        googleAnalyticsFromEnv: !!(process.env.GOOGLE_ANALYTICS_MEASUREMENT_ID && String(process.env.GOOGLE_ANALYTICS_MEASUREMENT_ID).trim()),
+        googleAdsenseFromEnv: !!(process.env.GOOGLE_ADSENSE_PUBLISHER_ID && String(process.env.GOOGLE_ADSENSE_PUBLISHER_ID).trim()),
       },
     })
   } catch (err) {
@@ -793,11 +1406,54 @@ app.get('/api/settings', (req, res) => {
 
 app.put('/api/settings', (req, res) => {
   try {
-    const { openaiApiKey, aiModel, wordpressUrl, wordpressUser, wordpressPassword, wordpressSites, wpCustomFields, autoPublishOnRewriteDone, autoPublishStatus, globalPrompt, dedupeHeadlinesAcrossSources, headlineSimilarityThreshold, wpFieldMap, teamName, teamDescription, environment, timezone, logRetentionHours, residentialProxyUrl } = req.body || {}
+    const {
+      openaiApiKey,
+      aiModel,
+      rewriteProvider,
+      ollamaBaseUrl,
+      ollamaModel,
+      ollamaApiKey,
+      ollamaApiKeys,
+      wordpressUrl,
+      wordpressUser,
+      wordpressPassword,
+      wordpressSites,
+      wpCustomFields,
+      autoPublishOnRewriteDone,
+      autoPublishStatus,
+      globalPrompt,
+      dedupeHeadlinesAcrossSources,
+      headlineSimilarityThreshold,
+      wpFieldMap,
+      teamName,
+      teamDescription,
+      environment,
+      timezone,
+      logRetentionHours,
+      residentialProxyUrl,
+      googleAnalyticsMeasurementId,
+      googleSearchConsoleVerification,
+      googleAdsensePublisherId,
+      taboolaPublisherId,
+    } = req.body || {}
     const data = loadData()
     const s = data.settings || {}
     if (openaiApiKey !== undefined) s.openaiApiKey = String(openaiApiKey).trim() || null
     if (aiModel !== undefined) s.aiModel = String(aiModel).trim() || 'gpt-4o-mini'
+    if (rewriteProvider !== undefined) {
+      const rp = String(rewriteProvider).toLowerCase()
+      s.rewriteProvider = rp === 'openai_only' ? 'openai_only' : 'ollama_first'
+    }
+    if (ollamaBaseUrl !== undefined) s.ollamaBaseUrl = String(ollamaBaseUrl).trim() || null
+    if (ollamaModel !== undefined) s.ollamaModel = String(ollamaModel).trim() || 'llama3.2'
+    if (ollamaApiKeys !== undefined && Array.isArray(ollamaApiKeys)) {
+      s.ollamaApiKeys = ollamaApiKeys.map(k => String(k).trim()).filter(Boolean)
+      s.ollamaApiKey = null
+    } else if (ollamaApiKey !== undefined) {
+      const one = String(ollamaApiKey).trim()
+      s.ollamaApiKeys = one ? [one] : []
+      s.ollamaApiKey = null
+    }
     if (wordpressUrl !== undefined) s.wordpressUrl = String(wordpressUrl).trim() || null
     if (wordpressUser !== undefined) s.wordpressUser = String(wordpressUser).trim() || null
     if (wordpressPassword !== undefined) s.wordpressPassword = String(wordpressPassword) || null
@@ -849,6 +1505,16 @@ app.put('/api/settings', (req, res) => {
       s.logRetentionHours = isNaN(h) ? 72 : Math.min(720, Math.max(24, h))
     }
     if (residentialProxyUrl !== undefined) s.residentialProxyUrl = residentialProxyUrl ? String(residentialProxyUrl).trim() || null : null
+    if (googleAnalyticsMeasurementId !== undefined) {
+      s.googleAnalyticsMeasurementId = googleAnalyticsMeasurementId ? String(googleAnalyticsMeasurementId).trim() : ''
+    }
+    if (googleSearchConsoleVerification !== undefined) {
+      s.googleSearchConsoleVerification = googleSearchConsoleVerification ? String(googleSearchConsoleVerification).trim() : ''
+    }
+    if (googleAdsensePublisherId !== undefined) {
+      s.googleAdsensePublisherId = googleAdsensePublisherId ? String(googleAdsensePublisherId).trim() : ''
+    }
+    if (taboolaPublisherId !== undefined) s.taboolaPublisherId = taboolaPublisherId ? String(taboolaPublisherId).trim() : ''
     data.settings = s
     saveData(data)
     const cfg = getConfig()
@@ -857,6 +1523,19 @@ app.put('/api/settings', (req, res) => {
       data: {
         openai: { configured: !!cfg.openaiApiKey, keyMask: maskKey(cfg.openaiApiKey) },
         aiModel: cfg.aiModel,
+        rewriteProvider: cfg.rewriteProvider || 'ollama_first',
+        ollamaBaseUrl: cfg.ollamaBaseUrl || 'http://127.0.0.1:11434',
+        ollamaModel: cfg.ollamaModel || 'llama3.2',
+        ollama: (() => {
+          const keys = Array.isArray(cfg.ollamaApiKeys) ? cfg.ollamaApiKeys : []
+          return {
+            configured: keys.length > 0,
+            keyMask: keys[0] ? maskKey(String(keys[0])) : '',
+            keyMasks: keys.map(k => maskKey(String(k))),
+            keyCount: keys.length,
+            keysFromEnv: !!cfg.ollamaKeysFromEnv,
+          }
+        })(),
         wordpress: { url: cfg.wordpressUrl, configured: !!(cfg.wordpressUser && cfg.wordpressPassword) },
         wordpressSites: sites,
         wpCustomFields: cfg.wpCustomFields,
@@ -869,6 +1548,12 @@ app.put('/api/settings', (req, res) => {
         residentialProxyUrl: cfg.residentialProxyUrl && cfg.residentialProxyUrl !== '__none__' ? '••••' + (cfg.residentialProxyUrl.slice(-4) || '') : null,
         residentialProxyConfigured: !!cfg.residentialProxyUrl && cfg.residentialProxyUrl !== '__none__',
         residentialProxyDisabled: cfg.residentialProxyUrl === '__none__',
+        googleAnalyticsMeasurementId: cfg.googleAnalyticsMeasurementId || '',
+        googleSearchConsoleVerification: cfg.googleSearchConsoleVerification || '',
+        googleAdsensePublisherId: cfg.googleAdsensePublisherId || '',
+        taboolaPublisherId: cfg.taboolaPublisherId || '',
+        googleAnalyticsFromEnv: !!(process.env.GOOGLE_ANALYTICS_MEASUREMENT_ID && String(process.env.GOOGLE_ANALYTICS_MEASUREMENT_ID).trim()),
+        googleAdsenseFromEnv: !!(process.env.GOOGLE_ADSENSE_PUBLISHER_ID && String(process.env.GOOGLE_ADSENSE_PUBLISHER_ID).trim()),
       },
     })
   } catch (err) {
@@ -1581,6 +2266,12 @@ app.post('/api/sources/:id/trigger', async (req, res) => {
         category: source.category || null,
         isRead: false,
         isStarred: false,
+        approvalStatus: 'pending',
+        approvalScore: 0,
+        approvalReasons: [],
+        approvedBy: null,
+        approvedAt: null,
+        rejectedReason: null,
       }
       data.articles.push(article)
       newArticles.push(article)
@@ -1596,7 +2287,7 @@ app.post('/api/sources/:id/trigger', async (req, res) => {
     for (const article of newArticles) {
       if (fullFetched >= fullFetchLimit) break
       try {
-        const fullContent = await fetchFullArticle(article.url)
+        const { content: fullContent, imageUrl } = await fetchFullArticle(article.url)
         if (fullContent) {
           const words = fullContent.split(/\s+/).filter(Boolean)
           article.fullContent = fullContent
@@ -1604,6 +2295,7 @@ app.post('/api/sources/:id/trigger', async (req, res) => {
           article.readTime = Math.max(1, Math.ceil(words.length / 200))
           fullFetched++
         }
+        if (!article.image && imageUrl) article.image = imageUrl
       } catch {
         // skip failed fetches, keep metadata
       }
@@ -1705,35 +2397,55 @@ app.delete('/api/logs/cleanup', (req, res) => {
 
 // ============ INBOX ============
 
+/** True when the article is live on WordPress or the public news site (not inbox-only). */
+function isArticlePublishedOut(a) {
+  return !!(a && (a.wpPostId || a.publishedToWebsite))
+}
+
 function countArticlesBySource(articles, sourceId) {
   const filtered = articles.filter(a => a.sourceId === sourceId)
   return {
     pending: filtered.filter(a => a.status === 'PENDING_REVIEW').length,
-    approved: filtered.filter(a => a.status === 'APPROVED').length,
+    approved: filtered.filter(a => a.status === 'APPROVED' && !isArticlePublishedOut(a)).length,
     rejected: filtered.filter(a => a.status === 'REJECTED').length,
     failed: filtered.filter(a => a.status === 'FETCH_FAILED' || a.status === 'EXTRACTION_FAILED').length,
     total: filtered.length,
   }
 }
 
+/** Query flags may be string, boolean, or array (duplicate keys) depending on client / Express version */
+function queryTruthy(v) {
+  if (v === true || v === 1) return true
+  if (v === false || v === 0) return false
+  if (Array.isArray(v)) return queryTruthy(v[0])
+  if (v == null) return false
+  const s = String(v).toLowerCase()
+  return s === '1' || s === 'true' || s === 'yes'
+}
+
 app.get('/api/inbox', (req, res) => {
   try {
     const data = loadData()
     let articles = [...(data.articles || [])]
-    const { status, page = 1, limit = 30, search, category, fromDate, toDate, published, activeSourcesOnly, sourceId, isRead, isStarred } = req.query
+    const { status: statusRaw, page = 1, limit = 30, search, category, fromDate, toDate, published, activeSourcesOnly, sourceId, isRead, isStarred, trendingOnly } = req.query
+    const status = Array.isArray(statusRaw) ? statusRaw[0] : statusRaw
 
-    if (sourceId) articles = articles.filter(a => a && a.sourceId === sourceId)
-    if (isRead === '1' || isRead === 'true') articles = articles.filter(a => a && a.isRead === true)
-    if (isRead === '0' || isRead === 'false') articles = articles.filter(a => a && !a.isRead)
-    if (isStarred === '1' || isStarred === 'true') articles = articles.filter(a => a && a.isStarred === true)
-    if (isStarred === '0' || isStarred === 'false') articles = articles.filter(a => a && !a.isStarred)
+    if (sourceId) articles = articles.filter(a => a && a.sourceId === (Array.isArray(sourceId) ? sourceId[0] : sourceId))
+    if (queryTruthy(isRead)) articles = articles.filter(a => a && a.isRead === true)
+    if (isRead === '0' || isRead === 'false' || isRead === false || isRead === 0) articles = articles.filter(a => a && !a.isRead)
+    if (queryTruthy(isStarred)) articles = articles.filter(a => a && a.isStarred === true)
+    if (isStarred === '0' || isStarred === 'false' || isStarred === false || isStarred === 0) articles = articles.filter(a => a && !a.isStarred)
+    if (queryTruthy(trendingOnly)) {
+      articles = articles.filter(a => a && a.isTrending === true)
+    }
 
-    if (activeSourcesOnly === '1' || activeSourcesOnly === 'true') {
+    if (queryTruthy(activeSourcesOnly)) {
       const userId = req.userId
       if (userId) {
         const prefs = data.userSourcePrefs?.[userId] || {}
         const activeSourceIds = new Set()
         for (const s of data.sources || []) {
+          if (!s || typeof s !== 'object' || !s.id) continue
           const p = prefs[s.id]
           const isActive = p?.isActive !== undefined ? p.isActive : s.isActive
           if (isActive) activeSourceIds.add(s.id)
@@ -1744,25 +2456,26 @@ app.get('/api/inbox', (req, res) => {
       }
     }
 
-    if (status && !(published === '1' || published === 'true')) {
+    if (status && !queryTruthy(published)) {
       articles = articles.filter(a => a && a.status === status)
     }
-    if (published === '1' || published === 'true') {
-      articles = articles.filter(a => a && a.wpPostId)
+    if (queryTruthy(published)) {
+      articles = articles.filter(a => a && isArticlePublishedOut(a))
     } else if (status === 'APPROVED') {
       // Exclude published articles from Approved tab — they belong in Published
-      articles = articles.filter(a => a && !a.wpPostId)
+      articles = articles.filter(a => a && !isArticlePublishedOut(a))
     }
-    if (category) articles = articles.filter(a => a && (a.category || '').toLowerCase() === String(category).toLowerCase())
+    const cat = Array.isArray(category) ? category[0] : category
+    if (cat) articles = articles.filter(a => a && String(a.category || '').toLowerCase() === String(cat).toLowerCase())
     if (search) {
       const q = String(search).toLowerCase()
-      articles = articles.filter(a =>
-        a && (
-          (a.title || '').toLowerCase().includes(q) ||
-          (a.description || '').toLowerCase().includes(q) ||
-          (a.source?.name || '').toLowerCase().includes(q)
-        )
-      )
+      articles = articles.filter(a => {
+        if (!a) return false
+        const t = String(a.title ?? '').toLowerCase()
+        const d = String(a.description ?? '').toLowerCase()
+        const sn = a.source && typeof a.source === 'object' ? String(a.source.name ?? '').toLowerCase() : ''
+        return t.includes(q) || d.includes(q) || sn.includes(q)
+      })
     }
     if (fromDate) {
       const from = new Date(String(fromDate))
@@ -1778,8 +2491,10 @@ app.get('/api/inbox', (req, res) => {
       }
     }
 
-    const p = Math.max(1, parseInt(page) || 1)
-    const l = Math.min(100, Math.max(1, parseInt(limit) || 30))
+    const pageOne = Array.isArray(page) ? page[0] : page
+    const limitOne = Array.isArray(limit) ? limit[0] : limit
+    const p = Math.max(1, parseInt(String(pageOne), 10) || 1)
+    const l = Math.min(100, Math.max(1, parseInt(String(limitOne), 10) || 30))
     const start = (p - 1) * l
     const paginated = articles.slice(start, start + l)
     const total = articles.length
@@ -1799,10 +2514,10 @@ app.get('/api/inbox/meta/stats', (req, res) => {
     res.json({
       inbox: {
         pending: articles.filter(a => a && a.status === 'PENDING_REVIEW').length,
-        approved: articles.filter(a => a && a.status === 'APPROVED').length,
+        approved: articles.filter(a => a && a.status === 'APPROVED' && !isArticlePublishedOut(a)).length,
         rejected: articles.filter(a => a && a.status === 'REJECTED').length,
         failed: articles.filter(a => a && (a.status === 'FETCH_FAILED' || a.status === 'EXTRACTION_FAILED')).length,
-        published: articles.filter(a => a && a.wpPostId).length,
+        published: articles.filter(a => a && isArticlePublishedOut(a)).length,
       },
       sources: { active: sources.filter(s => s && s.isActive && !s.isBlocked).length },
     })
@@ -1865,6 +2580,27 @@ app.post('/api/inbox/:id/reject', (req, res) => {
   } catch (err) {
     console.error('[POST /api/inbox/:id/reject]', err)
     res.status(500).json({ error: err.message || 'Failed to reject' })
+  }
+})
+
+/** Move a rejected article back to Pending for manual review. */
+app.post('/api/inbox/:id/restore', (req, res) => {
+  try {
+    const data = loadData()
+    const articles = data.articles || []
+    const idx = articles.findIndex(a => a && a.id === req.params.id)
+    if (idx === -1) return res.status(404).json({ error: 'Article not found' })
+    const a = articles[idx]
+    if (a.status !== 'REJECTED') {
+      return res.status(400).json({ error: 'Only rejected articles can be restored to pending' })
+    }
+    a.status = 'PENDING_REVIEW'
+    a.rejectedReason = null
+    saveData(data)
+    res.json({ data: a })
+  } catch (err) {
+    console.error('[POST /api/inbox/:id/restore]', err)
+    res.status(500).json({ error: err.message || 'Failed to restore' })
   }
 })
 
@@ -1984,13 +2720,14 @@ app.post('/api/inbox/:id/fetch', async (req, res) => {
       return res.status(400).json({ error: 'Article has no valid URL to fetch' })
     }
     try {
-      const fullContent = await fetchFullArticle(articleUrl)
+      const { content: fullContent, imageUrl } = await fetchFullArticle(articleUrl)
       if (fullContent) {
         const words = fullContent.split(/\s+/).filter(Boolean)
         article.fullContent = fullContent
         article.wordCount = words.length
         article.readTime = Math.max(1, Math.ceil(words.length / 200))
       }
+      if (!article.image && imageUrl) article.image = imageUrl
       saveData(data)
       res.json({ data: article })
     } catch (err) {
@@ -2069,21 +2806,19 @@ app.post('/api/inbox/:id/rewrite', async (req, res) => {
     }
     const content = article.fullContent || article.description || article.title
     if (!content) return res.status(400).json({ error: 'No content to rewrite. Fetch full article first.' })
-    const apiKey = getConfig().openaiApiKey
-    if (!apiKey) {
+    const cfg = getConfig()
+    const apiKey = cfg.openaiApiKey
+    const canTryOllama = cfg.rewriteProvider !== 'openai_only' && normalizeOllamaBaseUrl(cfg.ollamaBaseUrl || 'http://127.0.0.1:11434')
+    if (!canTryOllama && !apiKey) {
       return res.status(503).json({
-        error: 'AI rewrite not configured. Add your OpenAI API key in Settings.',
+        error: 'AI rewrite not configured. Add Ollama or an OpenAI API key in Settings.',
         data: { rewritten: null, needsConfig: true },
       })
     }
-    const model = getConfig().aiModel
-    const response = await fetch('https://api.openai.com/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
+    const model = cfg.aiModel
+    const rewritten = await rewriteChatWithFallback(
+      apiKey,
+      {
         model: model || 'gpt-4o-mini',
         messages: [
           {
@@ -2093,13 +2828,16 @@ app.post('/api/inbox/:id/rewrite', async (req, res) => {
           { role: 'user', content },
         ],
         max_tokens: 4000,
-      }),
-    })
-    const json = await response.json()
-    if (json.error) throw new Error(json.error.message)
-    const rewritten = json.choices?.[0]?.message?.content
-    if (!rewritten) throw new Error('No response from AI')
-    article.rewrittenContent = rewritten
+      },
+      'inbox-rewrite'
+    )
+    article.rewrittenContent = rewritten.text
+    article.quickRewriteMeta = {
+      provider: rewritten.provider,
+      model: rewritten.model,
+      usage: rewritten.usage,
+      at: new Date().toISOString(),
+    }
     saveData(data)
     res.json({ data: article })
   } catch (err) {
@@ -2285,24 +3023,164 @@ function similarityPercent(orig, rewritten) {
   return union === 0 ? 0 : Math.round((inter / union) * 1000) / 10
 }
 
-async function callOpenAI(apiKey, prompt, maxTokens = 500, model) {
-  const m = model || getConfig().aiModel || 'gpt-4o-mini'
+function normalizeOllamaBaseUrl(url) {
+  if (!url || typeof url !== 'string') return ''
+  return url.replace(/\/$/, '')
+}
+
+/** Ollama Cloud (https://ollama.com) requires Authorization: Bearer <key>. Local Ollama ignores extra headers. */
+function ollamaRequestHeaders(cfg) {
+  const k = nextOllamaApiKey(cfg)
+  const h = {}
+  if (k) h.Authorization = `Bearer ${k}`
+  return h
+}
+
+/** Node/undici fetch often reports only "fetch failed"; TLS/DNS details are usually on `cause`. */
+function formatNodeFetchError(e) {
+  if (!e) return 'Unknown error'
+  const primary = e.message || String(e)
+  const c = e.cause
+  if (!c) return primary
+  const secondary =
+    typeof c === 'object' && c !== null
+      ? c.message || c.code || (typeof c.errno === 'number' ? `errno ${c.errno}` : '') || String(c)
+      : String(c)
+  const combined = secondary && secondary !== primary ? `${primary} — ${secondary}` : primary
+  return combined.length > 220 ? combined.slice(0, 217) + '…' : combined
+}
+
+/** Normalize token usage from OpenAI or Ollama OpenAI-compatible JSON. */
+function usageFromChatJson(json) {
+  if (!json || typeof json !== 'object') return null
+  const u = json.usage
+  if (u && typeof u === 'object') {
+    const pt = Number(u.prompt_tokens ?? u.prompt_eval_count ?? 0) || 0
+    const ct = Number(u.completion_tokens ?? u.eval_count ?? 0) || 0
+    const tt = Number(u.total_tokens ?? pt + ct) || 0
+    if (pt || ct || tt) return { promptTokens: pt, completionTokens: ct, totalTokens: tt }
+  }
+  return null
+}
+
+function emptyProviderUsageTotals() {
+  return {
+    ollama: { promptTokens: 0, completionTokens: 0, totalTokens: 0, requests: 0 },
+    openai: { promptTokens: 0, completionTokens: 0, totalTokens: 0, requests: 0 },
+  }
+}
+
+function addTokensToTotals(totals, provider, usage) {
+  if (!totals || !usage) return
+  const k = provider === 'ollama' ? 'ollama' : 'openai'
+  const t = totals[k]
+  if (!t) return
+  const p = usage.promptTokens ?? 0
+  const c = usage.completionTokens ?? 0
+  const tot = usage.totalTokens ?? p + c
+  t.promptTokens += p
+  t.completionTokens += c
+  t.totalTokens += tot
+  t.requests += 1
+}
+
+/**
+ * Try Ollama (OpenAI-compatible /v1/chat/completions) first when rewriteProvider is ollama_first,
+ * then fall back to OpenAI when the key is set.
+ * @returns {{ text: string, provider: 'ollama'|'openai', model: string, usage: object|null }}
+ */
+async function rewriteChatWithFallback(apiKey, messagesBody, label = 'chat') {
+  const cfg = getConfig()
+  const openaiModel = messagesBody.model || cfg.aiModel || 'gpt-4o-mini'
+  const ollamaModel = cfg.ollamaModel || 'llama3.2'
+  const tryOllamaFirst = cfg.rewriteProvider !== 'openai_only'
+  const ollamaBase = tryOllamaFirst ? normalizeOllamaBaseUrl(cfg.ollamaBaseUrl || 'http://127.0.0.1:11434') : ''
+  const maxTok = messagesBody.max_tokens ?? 500
+  const messages = messagesBody.messages
+  const longTimeout =
+    typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+      ? { signal: AbortSignal.timeout(180000) }
+      : {}
+
+  if (tryOllamaFirst && ollamaBase) {
+    try {
+      const url = `${ollamaBase}/v1/chat/completions`
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...ollamaRequestHeaders(cfg) },
+        body: JSON.stringify({
+          model: ollamaModel,
+          messages,
+          max_tokens: maxTok,
+          stream: false,
+        }),
+        ...longTimeout,
+      })
+      const json = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        throw new Error(json.error?.message || json.message || `Ollama HTTP ${res.status}`)
+      }
+      if (json.error) throw new Error(json.error.message || String(json.error))
+      const text = json.choices?.[0]?.message?.content?.trim() || ''
+      if (!text) throw new Error('Empty response from Ollama')
+      console.log(`[${label}] OK via Ollama (${ollamaModel})`)
+      return {
+        text,
+        provider: 'ollama',
+        model: ollamaModel,
+        usage: usageFromChatJson(json),
+      }
+    } catch (e) {
+      console.warn(`[${label}] Ollama failed:`, e.message || e)
+    }
+  }
+
+  const key = apiKey && String(apiKey).trim()
+  if (!key) {
+    throw new Error(
+      tryOllamaFirst && ollamaBase
+        ? 'Ollama failed or unreachable. Add an OpenAI API key in Settings for ChatGPT fallback, or ensure Ollama is running (e.g. ollama serve).'
+        : 'AI rewrite not configured. Set Ollama or add an OpenAI API key in Settings.'
+    )
+  }
+
   const res = await fetch('https://api.openai.com/v1/chat/completions', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
+      Authorization: `Bearer ${key}`,
     },
     body: JSON.stringify({
-      model: m,
-      messages: [{ role: 'user', content: prompt }],
-      max_tokens: maxTokens,
+      model: openaiModel,
+      messages,
+      max_tokens: maxTok,
     }),
+    ...longTimeout,
   })
   const json = await res.json()
   if (json.error) throw new Error(json.error.message)
   const text = json.choices?.[0]?.message?.content?.trim() || ''
-  return text
+  if (!text) throw new Error('No response from OpenAI')
+  console.log(`[${label}] OK via OpenAI (${openaiModel})`)
+  return {
+    text,
+    provider: 'openai',
+    model: openaiModel,
+    usage: usageFromChatJson(json),
+  }
+}
+
+async function callOpenAI(apiKey, prompt, maxTokens = 500, model) {
+  const m = model || getConfig().aiModel || 'gpt-4o-mini'
+  return rewriteChatWithFallback(
+    apiKey,
+    {
+      model: m,
+      messages: [{ role: 'user', content: prompt }],
+      max_tokens: maxTokens,
+    },
+    'rewrite-pass'
+  )
 }
 
 const NEWSPIN_FOOTER = `<h4><em>Long or Short, get news the way you like. No ads. No redirections. Download Newspin and Stay Alert, The CSR Journal Mobile app, for fast, crisp, clean updates!</em></h4>
@@ -2413,22 +3291,23 @@ function buildPrompt(passId, lang, customPrompt, article, content, fullArticleTe
 
 async function runPass(apiKey, article, pass, fullArticleText, opts = {}) {
   const content = article.fullContent || article.description || article.title || ''
-  if (!content) return ''
+  if (!content) return { output: '', provider: 'openai', model: '', usage: null }
 
   const lang = opts.outputLanguage || 'english'
   const customPrompt = opts.customPrompt || null
 
   const prompt = buildPrompt(pass.id, lang, customPrompt, article, content, fullArticleText, opts)
-  if (!prompt) return ''
+  if (!prompt) return { output: '', provider: 'openai', model: '', usage: null }
 
   const charLimits = { char120: 50, char65: 20, push_notification: 30 }
   const maxTokens = charLimits[pass.id] || (pass.id === 'full' ? 2500 : pass.id === 'shortnews' ? 300 : pass.id === 'social_caption' ? 150 : 100)
-  let out = await callOpenAI(apiKey, prompt, maxTokens)
+  const result = await callOpenAI(apiKey, prompt, maxTokens)
+  let out = result.text
 
   if (pass.charLimit && out.length > pass.charLimit) {
     out = out.slice(0, pass.charLimit)
   }
-  return out
+  return { output: out, provider: result.provider, model: result.model, usage: result.usage }
 }
 
 app.get('/api/rewrite/:articleId', (req, res) => {
@@ -2471,9 +3350,11 @@ app.patch('/api/rewrite/:articleId', (req, res) => {
 
 app.post('/api/rewrite/:articleId/start', async (req, res) => {
   try {
-    const apiKey = getConfig().openaiApiKey
-    if (!apiKey) {
-      return res.status(503).json({ error: 'Set OpenAI API key in Settings to enable AI rewrite' })
+    const cfg = getConfig()
+    const apiKey = cfg.openaiApiKey
+    const canTryOllama = cfg.rewriteProvider !== 'openai_only' && normalizeOllamaBaseUrl(cfg.ollamaBaseUrl || 'http://127.0.0.1:11434')
+    if (!canTryOllama && !apiKey) {
+      return res.status(503).json({ error: 'Enable Ollama (default) or add an OpenAI API key in Settings for AI rewrite' })
     }
     const { outputLanguage, customPrompt, headingFormat, subheadingFormat, paragraphTag, tone, targetAudience, customInstruction, targetWordCount } = req.body || {}
     const data = loadData()
@@ -2513,6 +3394,10 @@ app.post('/api/rewrite/:articleId/start', async (req, res) => {
     rewrite.targetAudience = targetAudience || null
     rewrite.customInstruction = (customInstruction && String(customInstruction).trim()) ? String(customInstruction).trim() : null
     rewrite.targetWordCount = (targetWordCount != null && targetWordCount >= 100 && targetWordCount <= 2000) ? parseInt(targetWordCount, 10) : null
+    rewrite.usageTotals = emptyProviderUsageTotals()
+    rewrite.rewriteProviderSetting = cfg.rewriteProvider || 'ollama_first'
+    rewrite.ollamaModelLabel = cfg.ollamaModel || 'llama3.2'
+    rewrite.openaiModelLabel = cfg.aiModel || 'gpt-4o-mini'
     article.rewrite = rewrite
     article.rewriteStatus = 'RUNNING'
     rewrite.startedAt = new Date().toISOString()
@@ -2541,9 +3426,14 @@ app.post('/api/rewrite/:articleId/start', async (req, res) => {
       pass.output = ''
       saveData(data)
       try {
-        const output = await runPass(apiKey, article, pass, fullArticleText, opts)
+        const runResult = await runPass(apiKey, article, pass, fullArticleText, opts)
+        const output = runResult.output
         pass.output = output
         pass.originalOutput = output
+        pass.aiProvider = runResult.provider
+        pass.aiModel = runResult.model
+        pass.tokenUsage = runResult.usage
+        addTokensToTotals(rewrite.usageTotals, runResult.provider, runResult.usage)
         pass.status = 'DONE'
         if (passId === 'full') fullArticleText = output
       } catch (err) {
@@ -2565,6 +3455,17 @@ app.post('/api/rewrite/:articleId/start', async (req, res) => {
         fleschKincaid: fleschKincaid(rewrittenContent),
         seoScore: fullPass ? seoScore(article.title, rewrittenContent) : null,
         similarityPercent: similarityPercent(origContent, rewrittenContent),
+      }
+      ensureArticleApprovalFields(article)
+      const { score, reasons, autoApprove } = calculateAutoApproveScore(article, data)
+      article.approvalScore = score
+      article.approvalReasons = reasons
+      if (autoApprove) {
+        article.approvalStatus = 'auto_approved'
+        article.approvedBy = 'auto'
+        article.approvedAt = new Date().toISOString()
+      } else {
+        article.approvalStatus = 'pending'
       }
     }
     saveData(data)
@@ -2591,8 +3492,10 @@ app.post('/api/rewrite/:articleId/rerun', async (req, res) => {
     const ids = Array.isArray(passIds) ? passIds : []
     if (ids.length === 0) return res.status(400).json({ error: 'passIds array required' })
 
-    const apiKey = getConfig().openaiApiKey
-    if (!apiKey) return res.status(503).json({ error: 'Set OpenAI API key in Settings' })
+    const cfg = getConfig()
+    const apiKey = cfg.openaiApiKey
+    const canTryOllama = cfg.rewriteProvider !== 'openai_only' && normalizeOllamaBaseUrl(cfg.ollamaBaseUrl || 'http://127.0.0.1:11434')
+    if (!canTryOllama && !apiKey) return res.status(503).json({ error: 'Enable Ollama or add an OpenAI API key in Settings' })
 
     const data = loadData()
     const sources = data.sources || []
@@ -2607,6 +3510,10 @@ app.post('/api/rewrite/:articleId/rerun', async (req, res) => {
     if (targetAudience !== undefined) rewrite.targetAudience = targetAudience || null
     if (customInstruction !== undefined) rewrite.customInstruction = (customInstruction && String(customInstruction).trim()) ? String(customInstruction).trim() : null
     if (targetWordCount !== undefined) rewrite.targetWordCount = (targetWordCount >= 100 && targetWordCount <= 2000) ? parseInt(targetWordCount, 10) : null
+    if (!rewrite.usageTotals) rewrite.usageTotals = emptyProviderUsageTotals()
+    rewrite.rewriteProviderSetting = cfg.rewriteProvider || 'ollama_first'
+    rewrite.ollamaModelLabel = cfg.ollamaModel || 'llama3.2'
+    rewrite.openaiModelLabel = cfg.aiModel || 'gpt-4o-mini'
     article.rewrite = rewrite
     article.rewriteStatus = 'RUNNING'
     saveData(data)
@@ -2631,9 +3538,14 @@ app.post('/api/rewrite/:articleId/rerun', async (req, res) => {
       pass.status = 'RUNNING'
       saveData(data)
       try {
-        const output = await runPass(apiKey, article, pass, fullArticleText, opts)
+        const runResult = await runPass(apiKey, article, pass, fullArticleText, opts)
+        const output = runResult.output
         pass.output = output
         pass.originalOutput = output
+        pass.aiProvider = runResult.provider
+        pass.aiModel = runResult.model
+        pass.tokenUsage = runResult.usage
+        addTokensToTotals(rewrite.usageTotals, runResult.provider, runResult.usage)
         pass.status = 'DONE'
       } catch (err) {
         pass.status = 'FAILED'
@@ -2643,6 +3555,19 @@ app.post('/api/rewrite/:articleId/rerun', async (req, res) => {
     }
     article.rewriteStatus = rewrite.passes.every(p => p.status === 'DONE') ? 'DONE' : 'FAILED'
     rewrite.completedAt = new Date().toISOString()
+    if (article.rewriteStatus === 'DONE') {
+      ensureArticleApprovalFields(article)
+      const { score, reasons, autoApprove } = calculateAutoApproveScore(article, data)
+      article.approvalScore = score
+      article.approvalReasons = reasons
+      if (autoApprove) {
+        article.approvalStatus = 'auto_approved'
+        article.approvedBy = 'auto'
+        article.approvedAt = new Date().toISOString()
+      } else {
+        article.approvalStatus = 'pending'
+      }
+    }
     saveData(data)
 
     if (article.rewriteStatus === 'DONE' && getConfig().autoPublishOnRewriteDone) {
@@ -2755,15 +3680,18 @@ app.get('/api/rewrite/:articleId/quality', (req, res) => {
 
 app.post('/api/rewrite/:articleId/suggest-headlines', async (req, res) => {
   try {
-    const apiKey = getConfig().openaiApiKey
-    if (!apiKey) return res.status(503).json({ error: 'Set OpenAI API key in Settings' })
+    const cfg = getConfig()
+    const apiKey = cfg.openaiApiKey
+    const canTryOllama = cfg.rewriteProvider !== 'openai_only' && normalizeOllamaBaseUrl(cfg.ollamaBaseUrl || 'http://127.0.0.1:11434')
+    if (!canTryOllama && !apiKey) return res.status(503).json({ error: 'Enable Ollama or add an OpenAI API key in Settings' })
     const data = loadData()
     const article = (data.articles || []).find(a => a && a.id === req.params.articleId)
     if (!article) return res.status(404).json({ error: 'Article not found' })
     const content = (article.fullContent || article.description || article.title || '').slice(0, 2000)
     if (!content) return res.status(400).json({ error: 'No content' })
     const prompt = `Generate exactly 3 alternative news headlines for this article. Each headline must be under 65 characters. Output one headline per line, no numbering.\n\n${content}`
-    const text = await callOpenAI(apiKey, prompt, 80)
+    const headlineResult = await callOpenAI(apiKey, prompt, 80)
+    const text = headlineResult.text
     const headlines = text.split(/\n/).map(s => s.replace(/^\d+[.)]\s*/, '').trim()).filter(Boolean).slice(0, 3)
     res.json({ data: { headlines } })
   } catch (err) {
@@ -3282,6 +4210,168 @@ app.get('/api/publish/:articleId/wp-status', async (req, res) => {
   }
 })
 
+// ============ APPROVAL / AUTO-APPROVE ============
+
+app.post('/api/articles/:id/auto-review', (req, res) => {
+  try {
+    const data = loadData()
+    const article = (data.articles || []).find(a => a && a.id === req.params.id)
+    if (!article) return res.status(404).json({ error: 'Article not found' })
+    ensureArticleApprovalFields(article)
+    const { score, reasons, autoApprove } = calculateAutoApproveScore(article, data)
+    article.approvalScore = score
+    article.approvalReasons = reasons
+    if (autoApprove) {
+      article.approvalStatus = 'auto_approved'
+      article.approvedBy = 'auto'
+      article.approvedAt = new Date().toISOString()
+    } else {
+      article.approvalStatus = 'pending'
+    }
+    saveData(data)
+    res.json({ data: { score, reasons, autoApprove, approvalStatus: article.approvalStatus } })
+  } catch (err) {
+    console.error('[POST /api/articles/:id/auto-review]', err)
+    res.status(500).json({ error: err.message || 'Auto-review failed' })
+  }
+})
+
+app.post('/api/articles/:id/approve', (req, res) => {
+  try {
+    const data = loadData()
+    const article = (data.articles || []).find(a => a && a.id === req.params.id)
+    if (!article) return res.status(404).json({ error: 'Article not found' })
+    article.approvalStatus = 'human_approved'
+    article.approvedBy = req.userId || 'user'
+    article.approvedAt = new Date().toISOString()
+    article.rejectedReason = null
+    saveData(data)
+    res.json({ data: { id: article.id, approvalStatus: 'human_approved' } })
+  } catch (err) {
+    console.error('[POST /api/articles/:id/approve]', err)
+    res.status(500).json({ error: err.message || 'Approve failed' })
+  }
+})
+
+app.post('/api/articles/:id/reject', (req, res) => {
+  try {
+    const { reason } = req.body || {}
+    const data = loadData()
+    const article = (data.articles || []).find(a => a && a.id === req.params.id)
+    if (!article) return res.status(404).json({ error: 'Article not found' })
+    article.approvalStatus = 'rejected'
+    article.approvedBy = null
+    article.approvedAt = null
+    article.rejectedReason = typeof reason === 'string' ? reason : (reason?.value || reason?.notes || 'Rejected')
+    saveData(data)
+    res.json({ data: { id: article.id, approvalStatus: 'rejected' } })
+  } catch (err) {
+    console.error('[POST /api/articles/:id/reject]', err)
+    res.status(500).json({ error: err.message || 'Reject failed' })
+  }
+})
+
+app.post('/api/articles/:id/edit', (req, res) => {
+  try {
+    const { rewritten } = req.body || {}
+    const data = loadData()
+    const article = (data.articles || []).find(a => a && a.id === req.params.id)
+    if (!article) return res.status(404).json({ error: 'Article not found' })
+    if (!article.rewrite || !article.rewrite.passes) return res.status(400).json({ error: 'No rewrite to edit' })
+    if (rewritten && typeof rewritten === 'object') {
+      for (const pass of article.rewrite.passes) {
+        if (rewritten[pass.id] !== undefined) {
+          pass.output = String(rewritten[pass.id])
+        }
+      }
+    }
+    article.approvalStatus = 'human_approved'
+    article.approvedBy = req.userId || 'user'
+    article.approvedAt = new Date().toISOString()
+    article.rejectedReason = null
+    saveData(data)
+    res.json({ data: { id: article.id, approvalStatus: 'human_approved' } })
+  } catch (err) {
+    console.error('[POST /api/articles/:id/edit]', err)
+    res.status(500).json({ error: err.message || 'Edit failed' })
+  }
+})
+
+app.get('/api/articles/pending', (req, res) => {
+  try {
+    const data = loadData()
+    const sources = data.sources || []
+    let articles = (data.articles || []).filter(a => {
+      if (!a || a.approvalStatus !== 'pending') return false
+      if (!a.rewrite || !a.rewrite.passes?.every(p => p.status === 'DONE')) return false
+      return true
+    })
+    articles = articles.map(a => {
+      const src = sources.find(s => s && s.id === a.sourceId)
+      return { ...a, sourceName: src?.name || a.source?.name || 'Unknown' }
+    })
+    articles.sort((x, y) => new Date(y.rewrite?.completedAt || y.createdAt) - new Date(x.rewrite?.completedAt || x.createdAt))
+    res.json({ data: { items: articles } })
+  } catch (err) {
+    console.error('[GET /api/articles/pending]', err)
+    res.status(500).json({ error: err.message || 'Failed to load pending' })
+  }
+})
+
+app.get('/api/articles/approval-stats', (req, res) => {
+  try {
+    const data = loadData()
+    const articles = data.articles || []
+    const todayStart = new Date()
+    todayStart.setHours(0, 0, 0, 0)
+    const isToday = (d) => d && new Date(d) >= todayStart
+    const pending = articles.filter(a => a.approvalStatus === 'pending').length
+    const autoApprovedToday = articles.filter(a => a.approvalStatus === 'auto_approved' && isToday(a.approvedAt)).length
+    const humanReviewed = articles.filter(a => a.approvalStatus === 'human_approved').length
+    const rejected = articles.filter(a => a.approvalStatus === 'rejected').length
+    const published = articles.filter(a => a.status === 'EXPORTED').length
+    const autoTotal = articles.filter(a => a.approvalStatus === 'auto_approved').length
+    const manualTotal = articles.filter(a => a.approvalStatus === 'human_approved').length
+    const autoRate = (autoTotal + manualTotal) > 0 ? Math.round((autoTotal / (autoTotal + manualTotal)) * 100) : 0
+    res.json({
+      data: { pending, autoApprovedToday, humanReviewed, rejected, published, autoRate },
+    })
+  } catch (err) {
+    console.error('[GET /api/articles/approval-stats]', err)
+    res.status(500).json({ error: err.message || 'Failed to load stats' })
+  }
+})
+
+app.get('/api/settings/auto-approve', (req, res) => {
+  try {
+    res.json({ data: getAutoApproveConfig() })
+  } catch (err) {
+    console.error('[GET /api/settings/auto-approve]', err)
+    res.status(500).json({ error: err.message || 'Failed to load settings' })
+  }
+})
+
+app.post('/api/settings/auto-approve', (req, res) => {
+  try {
+    const { enabled, threshold, trustedSources, blockedKeywords, publishDelay, notifyOnReject } = req.body || {}
+    const data = loadData()
+    data.settings = data.settings || {}
+    data.settings.autoApprove = data.settings.autoApprove || {}
+    const s = data.settings.autoApprove
+    if (enabled !== undefined) s.enabled = !!enabled
+    if (threshold !== undefined) s.threshold = Math.min(100, Math.max(0, parseInt(threshold, 10) || 80))
+    if (trustedSources !== undefined) s.trustedSources = Array.isArray(trustedSources) ? trustedSources : []
+    if (blockedKeywords !== undefined) s.blockedKeywords = Array.isArray(blockedKeywords) ? blockedKeywords : []
+    if (publishDelay !== undefined) s.publishDelay = parseInt(publishDelay, 10) || 0
+    if (notifyOnReject !== undefined) s.notifyOnReject = !!notifyOnReject
+    saveData(data)
+    res.json({ data: getAutoApproveConfig() })
+  } catch (err) {
+    console.error('[POST /api/settings/auto-approve]', err)
+    res.status(500).json({ error: err.message || 'Failed to save settings' })
+  }
+})
+
 // ============ GLOBAL ERROR HANDLER ============
 
 app.use((err, req, res, next) => {
@@ -3310,6 +4400,8 @@ function refreshCronJobs() {
   cronJobs.clear()
   const data = loadData()
   const base = `http://localhost:${process.env.PORT || 4500}`
+  const internalKey = process.env.INTERNAL_TRIGGER_KEY || 'contentflow-internal-cron-dev'
+  const triggerHeaders = { 'X-Internal-Trigger-Key': internalKey }
   for (const source of data.sources || []) {
     if (!isSourceActiveForCron(source, data)) continue
     const schedule = (source.cronSchedule || '').trim() || cronFromFetchInterval(source.fetchInterval || '')
@@ -3320,8 +4412,12 @@ function refreshCronJobs() {
     }
     const task = cron.schedule(schedule, async () => {
       try {
-        const res = await fetch(`${base}/api/sources/${source.id}/trigger`, { method: 'POST' })
+        const res = await fetch(`${base}/api/sources/${source.id}/trigger`, { method: 'POST', headers: triggerHeaders })
         const json = await res.json().catch(() => ({}))
+        if (!res.ok) {
+          console.error(`[cron] ${source.name}: HTTP ${res.status}`, json.error || json)
+          return
+        }
         if (json.data?.scraped > 0) {
           console.log(`[cron] ${source.name}: scraped ${json.data.scraped} articles`)
         }
@@ -3334,30 +4430,32 @@ function refreshCronJobs() {
   console.log(`[cron] Scheduled ${cronJobs.size} source(s)`)
 }
 
-// ============ AUTO-CLEANUP: delete PENDING_REVIEW articles older than 48 h ============
+// ============ AUTO-REJECT: PENDING_REVIEW articles older than 24 h ============
 
-function runPendingCleanup() {
+function runPendingAutoReject() {
   try {
     const data = loadData()
-    const cutoff = new Date(Date.now() - 48 * 60 * 60 * 1000)
-    const before = (data.articles || []).length
-    data.articles = (data.articles || []).filter(a => {
-      if (!a || a.status !== 'PENDING_REVIEW') return true
+    const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000)
+    let rejected = 0
+    for (const a of data.articles || []) {
+      if (!a || a.status !== 'PENDING_REVIEW') continue
       const created = a.createdAt ? new Date(a.createdAt) : null
-      return !created || created >= cutoff
-    })
-    const deleted = before - data.articles.length
-    if (deleted > 0) {
+      if (!created || created >= cutoff) continue
+      a.status = 'REJECTED'
+      if (!a.rejectedReason) a.rejectedReason = 'Auto-rejected: pending more than 24 hours since fetch'
+      rejected++
+    }
+    if (rejected > 0) {
       saveData(data)
-      console.log(`[cleanup] Removed ${deleted} PENDING_REVIEW article(s) older than 48 h`)
+      console.log(`[cleanup] Auto-rejected ${rejected} PENDING_REVIEW article(s) older than 24 h`)
     }
   } catch (err) {
-    console.error('[cleanup] Pending article cleanup failed:', err.message)
+    console.error('[cleanup] Pending auto-reject failed:', err.message)
   }
 }
 
 // Run every hour
-cron.schedule('0 * * * *', runPendingCleanup)
+cron.schedule('0 * * * *', runPendingAutoReject)
 
 // ============ AUTO-CLEANUP: delete scrape logs older than configured retention ============
 
@@ -3385,6 +4483,502 @@ function runLogCleanup() {
 // Run log cleanup every 6 hours
 cron.schedule('0 */6 * * *', runLogCleanup)
 
+// ============ WEBSITE ARTICLES ============
+
+function generateSlug(title) {
+  if (!title || typeof title !== 'string') return uuidv4().slice(0, 8)
+  return title
+    .toLowerCase()
+    .replace(/[^\w\s-]/g, '')
+    .replace(/\s+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 80) || uuidv4().slice(0, 8)
+}
+
+function getRewriteOutput(article, passId) {
+  const pass = article?.rewrite?.passes?.find(p => p && p.id === passId)
+  return pass?.output || ''
+}
+
+function ensureUniqueSlug(slug, articles, excludeId) {
+  let s = slug
+  let n = 1
+  while (articles.some(a => a.slug === s && a.id !== excludeId)) {
+    s = `${slug}-${n++}`
+  }
+  return s
+}
+
+/** Match nav category slug to stored website article categories (aliases + compound slugs like world-news). */
+function websiteArticleMatchesCategory(storedCategory, requestedSlug) {
+  const reqRaw = String(requestedSlug ?? '').trim()
+  if (!reqRaw || reqRaw === 'undefined') return true
+  const req = reqRaw.toLowerCase()
+  const cat = String(storedCategory || '')
+    .toLowerCase()
+    .replace(/\s+/g, '-')
+    .replace(/_+/g, '-')
+  const groups = {
+    politics: ['politics', 'political', 'government', 'govt'],
+    business: ['business', 'economy', 'finance', 'markets', 'market'],
+    sports: ['sports', 'sport'],
+    technology: ['technology', 'tech', 'science', 'gadgets', 'it'],
+    entertainment: ['entertainment', 'movie', 'movies', 'bollywood', 'hollywood', 'music'],
+    world: ['world', 'international', 'global', 'foreign'],
+  }
+  const keys = groups[req] || [req]
+  return keys.some((g) => cat === g || cat.startsWith(`${g}-`))
+}
+
+// Get all published website articles
+app.get('/api/website/articles', (req, res) => {
+  try {
+    const data = loadData()
+    const articles = (data.websiteArticles || []).filter(a => a && a.status === 'published')
+    const { category, language, limit = '20', page = '1', sort = 'latest' } = req.query
+    let list = [...articles]
+    if (category) list = list.filter(a => websiteArticleMatchesCategory(a.category, category))
+    if (language) list = list.filter(a => (a.language || 'english') === language)
+    if (sort === 'trending') list.sort((a, b) => (b.views || 0) - (a.views || 0))
+    else list.sort((a, b) => new Date(b.publishedAt || 0) - new Date(a.publishedAt || 0))
+    const total = list.length
+    const lim = Math.min(100, parseInt(limit, 10) || 20)
+    const pg = Math.max(1, parseInt(page, 10) || 1)
+    const start = (pg - 1) * lim
+    list = list.slice(start, start + lim)
+    res.json({ articles: list, total })
+  } catch (err) {
+    console.error('[GET /api/website/articles]', err)
+    res.status(500).json({ error: err.message || 'Failed' })
+  }
+})
+
+// Get single article by slug
+app.get('/api/website/articles/:slug', (req, res) => {
+  try {
+    const data = loadData()
+    const articles = (data.websiteArticles || []).filter(a => a && a.status === 'published')
+    const article = articles.find(a => a.slug === req.params.slug)
+    if (!article) return res.status(404).json({ error: 'Article not found' })
+    res.json(article)
+  } catch (err) {
+    console.error('[GET /api/website/articles/:slug]', err)
+    res.status(500).json({ error: err.message || 'Failed' })
+  }
+})
+
+// Track article view (for trending)
+app.post('/api/website/articles/:slug/view', (req, res) => {
+  try {
+    const data = loadData()
+    const articles = data.websiteArticles || []
+    const article = articles.find(a => a && a.slug === req.params.slug)
+    if (article) {
+      article.views = (article.views || 0) + 1
+      article.updatedAt = new Date().toISOString()
+      saveData(data)
+    }
+    res.json({ ok: true })
+  } catch (err) {
+    console.error('[POST /api/website/articles/:slug/view]', err)
+    res.status(500).json({ error: err.message || 'Failed' })
+  }
+})
+
+// Search articles
+app.get('/api/website/articles/search', (req, res) => {
+  try {
+    const data = loadData()
+    const articles = (data.websiteArticles || []).filter(a => a && a.status === 'published')
+    const q = (req.query.q || '').toLowerCase().trim()
+    if (!q) return res.json({ articles: [] })
+    const list = articles.filter(a => {
+      const title = (a.seoTitle || a.title || '').toLowerCase()
+      const content = (a.content || a.excerpt || '').toLowerCase()
+      const tags = (a.tags || []).join(' ').toLowerCase()
+      return title.includes(q) || content.includes(q) || tags.includes(q)
+    })
+    list.sort((a, b) => new Date(b.publishedAt || 0) - new Date(a.publishedAt || 0))
+    res.json({ articles: list, total: list.length })
+  } catch (err) {
+    console.error('[GET /api/website/articles/search]', err)
+    res.status(500).json({ error: err.message || 'Failed' })
+  }
+})
+
+// Get trending
+app.get('/api/website/articles/trending', (req, res) => {
+  try {
+    const data = loadData()
+    const articles = (data.websiteArticles || []).filter(a => a && a.status === 'published')
+    const list = [...articles].sort((a, b) => (b.views || 0) - (a.views || 0)).slice(0, 10)
+    res.json({ articles: list })
+  } catch (err) {
+    console.error('[GET /api/website/articles/trending]', err)
+    res.status(500).json({ error: err.message || 'Failed' })
+  }
+})
+
+// Get breaking (latest 10)
+app.get('/api/website/articles/breaking', (req, res) => {
+  try {
+    const data = loadData()
+    const articles = (data.websiteArticles || []).filter(a => a && a.status === 'published')
+    const list = [...articles].sort((a, b) => new Date(b.publishedAt || 0) - new Date(a.publishedAt || 0)).slice(0, 10)
+    res.json({ articles: list })
+  } catch (err) {
+    console.error('[GET /api/website/articles/breaking]', err)
+    res.status(500).json({ error: err.message || 'Failed' })
+  }
+})
+
+function firstFeaturedImageUrlFromArticleHtml(source, fullHtml) {
+  const tryHtml = [fullHtml, source.rewrittenContent, source.fullContent].filter(Boolean)
+  for (const html of tryHtml) {
+    const m = String(html).match(/<img[^>]+(?:src|data-src)=["']([^"']+)["'][^>]*>/i)
+    if (!m?.[1]) continue
+    let u = m[1].trim()
+    if (u.startsWith('//')) u = 'https:' + u
+    if (u.startsWith('http://') || u.startsWith('https://')) return u
+  }
+  return null
+}
+
+// Publish from CSR Studio
+app.post('/api/website/publish', async (req, res) => {
+  try {
+    const { articleId, overrides = {} } = req.body || {}
+    const data = loadData()
+    const source = (data.articles || []).find(a => a && a.id === articleId)
+    if (!source) return res.status(404).json({ error: 'Article not found' })
+
+    const full = getRewriteOutput(source, 'full')
+    const short = getRewriteOutput(source, 'shortnews')
+    const char120 = getRewriteOutput(source, 'char120')
+    const char65 = getRewriteOutput(source, 'char65')
+    const keywords = getRewriteOutput(source, 'keywords')
+    const tags = keywords ? keywords.split(/[,;]/).map(s => s.trim()).filter(Boolean) : []
+
+    const src = (data.sources || []).find(s => s && s.id === source.sourceId)
+    const cat = overrides.category || src?.category || source.source?.category || source.category || 'general'
+
+    const baseTitle = overrides.title || char65 || source.title || 'Untitled'
+    const slug = ensureUniqueSlug(
+      generateSlug(baseTitle),
+      data.websiteArticles || [],
+      null
+    )
+
+    // Auto-fetch and save featured image for adtech website (avoids hotlinking, ensures persistence)
+    let featuredImage = overrides.featuredImage || source.image || firstFeaturedImageUrlFromArticleHtml(source, full) || null
+    if (featuredImage && featuredImage.startsWith('http')) {
+      const savedUrl = await fetchAndSaveImageForWebsite(featuredImage)
+      if (savedUrl) featuredImage = savedUrl
+    }
+
+    const websiteArticle = {
+      id: uuidv4(),
+      slug,
+      title: source.title || 'Untitled',
+      seoTitle: overrides.title || char65 || source.title,
+      seoDescription: char120,
+      content: full,
+      excerpt: short,
+      featuredImage,
+      category: String(cat).toLowerCase().replace(/\s+/g, '-'),
+      tags,
+      language: source.rewrite?.outputLanguage || source.language || 'english',
+      source: source.source?.name || source.siteName || 'Unknown',
+      sourceUrl: source.url || '',
+      originalArticleId: source.id,
+      status: 'published',
+      publishedAt: new Date().toISOString(),
+      scheduledAt: null,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      views: 0,
+    }
+
+    data.websiteArticles = data.websiteArticles || []
+    data.websiteArticles.push(websiteArticle)
+
+    source.publishedToWebsite = true
+    source.websiteArticleId = websiteArticle.id
+    source.websiteSlug = websiteArticle.slug
+
+    saveData(data)
+    res.json({ success: true, article: websiteArticle })
+  } catch (err) {
+    console.error('[POST /api/website/publish]', err)
+    res.status(500).json({ error: err.message || 'Failed' })
+  }
+})
+
+// ============ WEBSITE CMS ============
+
+function getAllWebsiteArticles(data) {
+  return [...(data.websiteArticles || []), ...(data.websiteDrafts || [])]
+}
+
+app.get('/api/website/cms/articles', (req, res) => {
+  try {
+    const data = loadData()
+    const all = getAllWebsiteArticles(data)
+    const { status, category, language } = req.query
+    let list = all
+    if (status) list = list.filter(a => a.status === status)
+    if (category) list = list.filter(a => websiteArticleMatchesCategory(a.category, category))
+    if (language) list = list.filter(a => (a.language || 'english') === language)
+    const sortTs = x => {
+      const t = Date.parse(String(x?.updatedAt || x?.createdAt || 0))
+      return Number.isFinite(t) ? t : 0
+    }
+    list.sort((a, b) => sortTs(b) - sortTs(a))
+    res.json({ articles: list, total: list.length })
+  } catch (err) {
+    console.error('[GET /api/website/cms/articles]', err)
+    res.status(500).json({ error: err.message || 'Failed' })
+  }
+})
+
+app.post('/api/website/cms/articles', (req, res) => {
+  try {
+    const body = req.body || {}
+    const data = loadData()
+    const slug = ensureUniqueSlug(
+      generateSlug(body.seoTitle || body.title || 'untitled'),
+      getAllWebsiteArticles(data),
+      null
+    )
+    const article = {
+      id: uuidv4(),
+      slug,
+      title: body.title || 'Untitled',
+      seoTitle: body.seoTitle || body.title,
+      seoDescription: body.seoDescription || '',
+      content: body.content || '',
+      excerpt: body.excerpt || '',
+      featuredImage: body.featuredImage || null,
+      category: (body.category || 'general').toLowerCase().replace(/\s+/g, '-'),
+      tags: Array.isArray(body.tags) ? body.tags : [],
+      language: body.language || 'english',
+      source: body.source || '',
+      sourceUrl: body.sourceUrl || '',
+      originalArticleId: null,
+      status: body.status || 'draft',
+      publishedAt: body.status === 'published' ? new Date().toISOString() : null,
+      scheduledAt: body.scheduledAt || null,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      views: 0,
+    }
+    if (article.status === 'draft') {
+      data.websiteDrafts = data.websiteDrafts || []
+      data.websiteDrafts.push(article)
+    } else {
+      data.websiteArticles = data.websiteArticles || []
+      data.websiteArticles.push(article)
+    }
+    saveData(data)
+    res.json({ success: true, article })
+  } catch (err) {
+    console.error('[POST /api/website/cms/articles]', err)
+    res.status(500).json({ error: err.message || 'Failed' })
+  }
+})
+
+app.get('/api/website/cms/articles/:id', (req, res) => {
+  try {
+    const data = loadData()
+    const id = req.params.id
+    const all = getAllWebsiteArticles(data)
+    const article = all.find(a => a.id === id)
+    if (!article) return res.status(404).json({ error: 'Article not found' })
+    res.json({ success: true, article })
+  } catch (err) {
+    console.error('[GET /api/website/cms/articles/:id]', err)
+    res.status(500).json({ error: err.message || 'Failed' })
+  }
+})
+
+app.put('/api/website/cms/articles/:id', (req, res) => {
+  try {
+    const data = loadData()
+    const id = req.params.id
+    const body = req.body || {}
+    const inArticles = (data.websiteArticles || []).findIndex(a => a.id === id)
+    const inDrafts = (data.websiteDrafts || []).findIndex(a => a.id === id)
+    const arr = inArticles >= 0 ? data.websiteArticles : data.websiteDrafts
+    const idx = inArticles >= 0 ? inArticles : inDrafts
+    if (idx < 0) return res.status(404).json({ error: 'Article not found' })
+    const article = arr[idx]
+    if (body.seoTitle !== undefined) article.seoTitle = body.seoTitle
+    if (body.seoDescription !== undefined) article.seoDescription = body.seoDescription
+    if (body.content !== undefined) article.content = body.content
+    if (body.excerpt !== undefined) article.excerpt = body.excerpt
+    if (body.featuredImage !== undefined) article.featuredImage = body.featuredImage
+    if (body.category !== undefined) article.category = String(body.category).toLowerCase().replace(/\s+/g, '-')
+    if (body.tags !== undefined) article.tags = Array.isArray(body.tags) ? body.tags : []
+    if (body.language !== undefined) article.language = body.language
+    if (body.status !== undefined) article.status = body.status
+    article.updatedAt = new Date().toISOString()
+    if (body.slug !== undefined) article.slug = ensureUniqueSlug(body.slug, getAllWebsiteArticles(data), id)
+    saveData(data)
+    res.json({ success: true, article })
+  } catch (err) {
+    console.error('[PUT /api/website/cms/articles/:id]', err)
+    res.status(500).json({ error: err.message || 'Failed' })
+  }
+})
+
+app.delete('/api/website/cms/articles/:id', (req, res) => {
+  try {
+    const data = loadData()
+    const id = req.params.id
+    data.websiteArticles = (data.websiteArticles || []).filter(a => a.id !== id)
+    data.websiteDrafts = (data.websiteDrafts || []).filter(a => a.id !== id)
+    saveData(data)
+    res.json({ success: true })
+  } catch (err) {
+    console.error('[DELETE /api/website/cms/articles/:id]', err)
+    res.status(500).json({ error: err.message || 'Failed' })
+  }
+})
+
+app.post('/api/website/cms/articles/:id/publish', (req, res) => {
+  try {
+    const data = loadData()
+    const id = req.params.id
+    const draftIdx = (data.websiteDrafts || []).findIndex(a => a.id === id)
+    if (draftIdx < 0) return res.status(404).json({ error: 'Draft not found' })
+    const article = data.websiteDrafts.splice(draftIdx, 1)[0]
+    article.status = 'published'
+    article.publishedAt = new Date().toISOString()
+    article.updatedAt = article.publishedAt
+    data.websiteArticles = data.websiteArticles || []
+    data.websiteArticles.push(article)
+    saveData(data)
+    res.json({ success: true, article })
+  } catch (err) {
+    console.error('[POST /api/website/cms/articles/:id/publish]', err)
+    res.status(500).json({ error: err.message || 'Failed' })
+  }
+})
+
+app.post('/api/website/cms/articles/:id/unpublish', (req, res) => {
+  try {
+    const data = loadData()
+    const id = req.params.id
+    const artIdx = (data.websiteArticles || []).findIndex(a => a.id === id)
+    if (artIdx < 0) return res.status(404).json({ error: 'Article not found' })
+    const article = data.websiteArticles.splice(artIdx, 1)[0]
+    article.status = 'unpublished'
+    article.updatedAt = new Date().toISOString()
+    data.websiteDrafts = data.websiteDrafts || []
+    data.websiteDrafts.push(article)
+    saveData(data)
+    res.json({ success: true, article })
+  } catch (err) {
+    console.error('[POST /api/website/cms/articles/:id/unpublish]', err)
+    res.status(500).json({ error: err.message || 'Failed' })
+  }
+})
+
+app.post('/api/website/cms/articles/:id/schedule', (req, res) => {
+  try {
+    const data = loadData()
+    const id = req.params.id
+    const { publishAt } = req.body || {}
+    const all = getAllWebsiteArticles(data)
+    const article = all.find(a => a.id === id)
+    if (!article) return res.status(404).json({ error: 'Article not found' })
+    article.scheduledAt = publishAt || null
+    article.status = 'scheduled'
+    article.updatedAt = new Date().toISOString()
+    saveData(data)
+    res.json({ success: true, article })
+  } catch (err) {
+    console.error('[POST /api/website/cms/articles/:id/schedule]', err)
+    res.status(500).json({ error: err.message || 'Failed' })
+  }
+})
+
+// ============ TRENDS ============
+
+const DEFAULT_TREND_SETTINGS = {
+  enabled: true,
+  fetchInterval: 15,
+  autoAddToInbox: false,
+  autoRewrite: false,
+  autoPublish: false,
+  minTrafficScore: 10000,
+  categories: ['all'],
+  languages: ['english', 'hindi'],
+  geo: 'IN',
+}
+
+app.get('/api/trends', (req, res) => {
+  try {
+    const data = loadData()
+    res.json({
+      success: true,
+      data: {
+        trends: data.trends || { lastFetched: null, all: [], english: [], hindi: [], realtime: [] },
+      },
+    })
+  } catch (err) {
+    console.error('[GET /api/trends]', err)
+    res.status(500).json({ error: err.message || 'Failed' })
+  }
+})
+
+app.post('/api/trends/fetch', async (req, res) => {
+  try {
+    const data = loadData()
+    const result = await processTrends(data, saveData)
+    res.json(result)
+  } catch (err) {
+    console.error('[POST /api/trends/fetch]', err)
+    res.status(500).json({ success: false, error: err.message || 'Failed' })
+  }
+})
+
+app.get('/api/articles/trending-inbox', (req, res) => {
+  try {
+    const data = loadData()
+    const trending = (data.articles || []).filter((a) => a && a.isTrending)
+    res.json({ success: true, data: { articles: trending } })
+  } catch (err) {
+    console.error('[GET /api/articles/trending-inbox]', err)
+    res.status(500).json({ error: err.message || 'Failed' })
+  }
+})
+
+app.get('/api/trends/settings', (req, res) => {
+  try {
+    const data = loadData()
+    const settings = data.settings?.trends || DEFAULT_TREND_SETTINGS
+    res.json({ data: settings })
+  } catch (err) {
+    console.error('[GET /api/trends/settings]', err)
+    res.status(500).json({ error: err.message || 'Failed' })
+  }
+})
+
+app.post('/api/trends/settings', (req, res) => {
+  try {
+    const data = loadData()
+    data.settings = data.settings || {}
+    data.settings.trends = { ...DEFAULT_TREND_SETTINGS, ...data.settings.trends, ...req.body }
+    saveData(data)
+    res.json({ success: true, data: data.settings.trends })
+  } catch (err) {
+    console.error('[POST /api/trends/settings]', err)
+    res.status(500).json({ error: err.message || 'Failed' })
+  }
+})
+
 // ============ SERVER ============
 
 const PORT = process.env.PORT || 4500
@@ -3396,7 +4990,30 @@ app.listen(PORT, () => {
   }
   console.log(`ContentFlow API running at http://localhost:${PORT}/api`)
   refreshCronJobs()
-  // Run once on startup to clean up any stale pending articles and logs
-  runPendingCleanup()
+  runPendingAutoReject()
   runLogCleanup()
+  // Trends cron: every 15 minutes
+  cron.schedule('*/15 * * * *', async () => {
+    const d = loadData()
+    if (d.settings?.trends?.enabled !== false) {
+      console.log('[Cron] Fetching Google Trends...')
+      try {
+        await processTrends(d, saveData)
+      } catch (e) {
+        console.error('[Cron] Trends fetch failed:', e?.message)
+      }
+    }
+  })
+  // Initial trends fetch after 5s
+  setTimeout(async () => {
+    const d = loadData()
+    if (d.settings?.trends?.enabled !== false) {
+      console.log('[Trends] Initial fetch...')
+      try {
+        await processTrends(d, saveData)
+      } catch (e) {
+        console.error('[Trends] Initial fetch failed:', e?.message)
+      }
+    }
+  }, 5000)
 })
